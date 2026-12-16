@@ -37,11 +37,6 @@ A one-page cheat sheet for the AI Toolkit enterprise architecture.
   ├── 03-integrations/    Provider & observability integrations
   └── 04-tools/           Developer tools and playgrounds
 
-📖 apps/                   Public-facing applications
-  ├── docs/               Main documentation
-  ├── www/                Website
-  └── studio/             Developer studio
-
 🛠️  tools/                 Development tools & scripts
 ```
 
@@ -413,19 +408,19 @@ cat CODEOWNERS
 
 ## Useful Files
 
-| File                                | Purpose                                 |
-| ----------------------------------- | --------------------------------------- |
-| `AGENTS.md` + `architecture/`       | Architecture overview + domain docs     |
-| `architecture/domain-mapping.md`    | Canonical package-to-domain mapping     |
-| `architecture/DEPENDENCY_RULES.md`  | Layer dependency rules                  |
-| `architecture/FUTURE_DOMAINS.md`    | Future domain implementation plans      |
-| `CONTRIBUTOR_ONBOARDING.md`         | New contributor guide                   |
-| `ENHANCED_REFACTORING_STRUCTURE.md` | 400% platform architecture plan         |
-| `CODEOWNERS`                        | Package ownership & review requirements |
-| `ADR/`                              | Architecture decisions                  |
-| `turbo.json`                        | Monorepo task configuration             |
-| `pnpm-workspace.yaml`               | Workspace definition                    |
-| `tsconfig.json`                     | TypeScript project references           |
+| File                                | Purpose                                                                 |
+| ----------------------------------- | ----------------------------------------------------------------------- |
+| `AGENTS.md` + `architecture/`       | Architecture overview + domain docs                                     |
+| `architecture/domain-mapping.md`    | Canonical package-to-domain mapping                                     |
+| `architecture/DEPENDENCY_RULES.md`  | Layer dependency rules                                                  |
+| `architecture/FUTURE_DOMAINS.md`    | Future domain implementation plans                                      |
+| `CONTRIBUTOR_ONBOARDING.md`         | New contributor guide                                                   |
+| `ENHANCED_REFACTORING_STRUCTURE.md` | Historical refactoring/platform planning snapshot (superseded in parts) |
+| `CODEOWNERS`                        | Package ownership & review requirements                                 |
+| `ADR/`                              | Architecture decisions                                                  |
+| `turbo.json`                        | Monorepo task configuration                                             |
+| `pnpm-workspace.yaml`               | Workspace definition                                                    |
+| `tsconfig.json`                     | TypeScript project references                                           |
 
 ---
 
