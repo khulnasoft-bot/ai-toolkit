@@ -4,3 +4,6 @@ export * from './task-spec';
 export * from './agent-contract';
 export * from './event-envelope';
 export * from './verification-manifest';
+export * from './artifact';
+export * from './approval';
+export * from './approval-request';

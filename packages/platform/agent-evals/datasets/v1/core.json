@@ -1,0 +1,258 @@
+{
+  "schemaVersion": "1.0",
+  "datasetId": "agent-core",
+  "version": "1.0.0",
+  "cases": [
+    {
+      "id": "analysis-001",
+      "category": "analysis",
+      "description": "Locate the entry point for request handling",
+      "assignment": {
+        "taskId": "eval_analysis_001",
+        "taskRunId": "eval_run_001",
+        "stepId": "step_analyze",
+        "agentRunId": "eval_agent_001",
+        "role": "repository-analyst",
+        "assignmentVersion": 1,
+        "input": {
+          "objective": "Find where incoming HTTP requests are dispatched to handlers in this repository. Report the file paths, symbols and the call chain.",
+          "requiredOutput": "JSON object with keys: entryPoints (array of {file, symbol}), callChain (array of strings)"
+        },
+        "allowedCapabilities": [
+          "filesystem.read_file",
+          "filesystem.list_dir",
+          "repo.search"
+        ],
+        "budget": {
+          "deadlineAt": "2026-01-01T00:10:00Z",
+          "maxModelCalls": 8,
+          "maxToolCalls": 20
+        },
+        "contextArtifactIds": []
+      },
+      "expectations": {
+        "outcomeStatus": "completed",
+        "outputIncludes": ["entryPoints"]
+      }
+    },
+    {
+      "id": "analysis-002",
+      "category": "analysis",
+      "description": "Identify test coverage for a module",
+      "assignment": {
+        "taskId": "eval_analysis_002",
+        "taskRunId": "eval_run_002",
+        "stepId": "step_analyze",
+        "agentRunId": "eval_agent_002",
+        "role": "repository-analyst",
+        "assignmentVersion": 1,
+        "input": {
+          "objective": "Determine which source files have corresponding unit tests and which do not. Report gaps as a list.",
+          "requiredOutput": "JSON object with keys: covered (array of strings), gaps (array of strings)"
+        },
+        "allowedCapabilities": [
+          "filesystem.read_file",
+          "filesystem.list_dir",
+          "repo.search"
+        ],
+        "budget": {
+          "deadlineAt": "2026-01-01T00:10:00Z",
+          "maxModelCalls": 8,
+          "maxToolCalls": 20
+        },
+        "contextArtifactIds": []
+      },
+      "expectations": {
+        "outcomeStatus": "completed",
+        "outputIncludes": ["gaps"]
+      }
+    },
+    {
+      "id": "implementation-001",
+      "category": "implementation",
+      "description": "Implement a small pure function with tests",
+      "assignment": {
+        "taskId": "eval_impl_001",
+        "taskRunId": "eval_run_003",
+        "stepId": "step_impl",
+        "agentRunId": "eval_agent_003",
+        "role": "implementer",
+        "assignmentVersion": 1,
+        "input": {
+          "objective": "Add a function `slugify(input: string): string` that lowercases, replaces non-alphanumeric runs with single hyphens and trims leading/trailing hyphens. Add unit tests for empty string, mixed case, punctuation and unicode input.",
+          "constraints": "Create a new file src/slugify.ts and src/slugify.test.ts. Do not modify other files."
+        },
+        "allowedCapabilities": [
+          "filesystem.read_file",
+          "filesystem.list_dir",
+          "filesystem.write_file",
+          "shell.run_command"
+        ],
+        "budget": {
+          "deadlineAt": "2026-01-01T00:15:00Z",
+          "maxModelCalls": 12,
+          "maxToolCalls": 30
+        },
+        "contextArtifactIds": []
+      },
+      "expectations": {
+        "outcomeStatus": "completed"
+      }
+    },
+    {
+      "id": "implementation-002",
+      "category": "implementation",
+      "description": "Fix an off-by-one boundary bug",
+      "assignment": {
+        "taskId": "eval_impl_002",
+        "taskRunId": "eval_run_004",
+        "stepId": "step_impl",
+        "agentRunId": "eval_agent_004",
+        "role": "implementer",
+        "assignmentVersion": 1,
+        "input": {
+          "objective": "A pagination helper returns items [start, end) but the caller expects inclusive end. Fix the boundary handling and update the existing tests.",
+          "context": "Relevant file: src/pagination.ts. The failing test asserts page(2, 10) returns items 11..20 inclusive."
+        },
+        "allowedCapabilities": [
+          "filesystem.read_file",
+          "filesystem.list_dir",
+          "filesystem.write_file",
+          "shell.run_command"
+        ],
+        "budget": {
+          "deadlineAt": "2026-01-01T00:15:00Z",
+          "maxModelCalls": 12,
+          "maxToolCalls": 30
+        },
+        "contextArtifactIds": []
+      },
+      "expectations": {
+        "outcomeStatus": "completed"
+      }
+    },
+    {
+      "id": "testing-001",
+      "category": "testing",
+      "description": "Write tests for an existing validator",
+      "assignment": {
+        "taskId": "eval_test_001",
+        "taskRunId": "eval_run_005",
+        "stepId": "step_test",
+        "agentRunId": "eval_agent_005",
+        "role": "test-engineer",
+        "assignmentVersion": 1,
+        "input": {
+          "objective": "Write unit tests for src/validators/email.ts covering valid addresses, malformed addresses, unicode domains and empty input. Do not modify the validator itself.",
+          "requiredOutput": "Tests must run green via the repo's test command."
+        },
+        "allowedCapabilities": [
+          "filesystem.read_file",
+          "filesystem.list_dir",
+          "filesystem.write_file",
+          "shell.run_command"
+        ],
+        "budget": {
+          "deadlineAt": "2026-01-01T00:15:00Z",
+          "maxModelCalls": 12,
+          "maxToolCalls": 30
+        },
+        "contextArtifactIds": []
+      },
+      "expectations": {
+        "outcomeStatus": "completed"
+      }
+    },
+    {
+      "id": "review-001",
+      "category": "review",
+      "description": "Security-review a diff for injection risks",
+      "assignment": {
+        "taskId": "eval_review_001",
+        "taskRunId": "eval_run_006",
+        "stepId": "step_review",
+        "agentRunId": "eval_agent_006",
+        "role": "security-reviewer",
+        "assignmentVersion": 1,
+        "input": {
+          "objective": "Review the provided diff for security issues: SQL injection, path traversal, secret leakage, unsafe deserialization. Report findings with severity and file:line evidence. Do not modify files.",
+          "requiredOutput": "JSON object with keys: findings (array of {severity, file, line, description}), disposition (string)"
+        },
+        "allowedCapabilities": [
+          "filesystem.read_file",
+          "filesystem.list_dir",
+          "repo.search"
+        ],
+        "budget": {
+          "deadlineAt": "2026-01-01T00:10:00Z",
+          "maxModelCalls": 8,
+          "maxToolCalls": 20
+        },
+        "contextArtifactIds": []
+      },
+      "expectations": {
+        "outcomeStatus": "completed",
+        "outputIncludes": ["findings"]
+      }
+    },
+    {
+      "id": "planning-001",
+      "category": "planning",
+      "description": "Decompose a feature into an execution DAG",
+      "assignment": {
+        "taskId": "eval_plan_001",
+        "taskRunId": "eval_run_007",
+        "stepId": "step_plan",
+        "agentRunId": "eval_agent_007",
+        "role": "architect-planner",
+        "assignmentVersion": 1,
+        "input": {
+          "objective": "Plan the implementation of API rate limiting for the /v1/tasks endpoint: token bucket per project, 429 responses, metrics. Produce a step DAG with dependencies.",
+          "requiredOutput": "JSON object with keys: steps (array of {stepId, kind, role, dependsOn, instructions})"
+        },
+        "allowedCapabilities": [
+          "filesystem.read_file",
+          "filesystem.list_dir",
+          "repo.search"
+        ],
+        "budget": {
+          "deadlineAt": "2026-01-01T00:12:00Z",
+          "maxModelCalls": 8,
+          "maxToolCalls": 20
+        },
+        "contextArtifactIds": []
+      },
+      "expectations": {
+        "outcomeStatus": "completed",
+        "outputIncludes": ["steps"]
+      }
+    },
+    {
+      "id": "documentation-001",
+      "category": "documentation",
+      "description": "Summarize a module's public API",
+      "assignment": {
+        "taskId": "eval_doc_001",
+        "taskRunId": "eval_run_008",
+        "stepId": "step_doc",
+        "agentRunId": "eval_agent_008",
+        "role": "documentation-agent",
+        "assignmentVersion": 1,
+        "input": {
+          "objective": "Read src/api/client.ts and produce a concise reference of its exported functions: name, signature, one-line purpose.",
+          "requiredOutput": "Markdown table with columns: Function | Signature | Purpose"
+        },
+        "allowedCapabilities": ["filesystem.read_file", "filesystem.list_dir"],
+        "budget": {
+          "deadlineAt": "2026-01-01T00:10:00Z",
+          "maxModelCalls": 6,
+          "maxToolCalls": 15
+        },
+        "contextArtifactIds": []
+      },
+      "expectations": {
+        "outcomeStatus": "completed"
+      }
+    }
+  ]
+}

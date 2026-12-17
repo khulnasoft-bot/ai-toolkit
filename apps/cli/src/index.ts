@@ -9,6 +9,14 @@ Usage:
   aitk task show <task-id> [--json]
   aitk task list --project <id> [--json]
   aitk task cancel <task-id> [--json]
+  aitk task artifacts <task-id> [--json]
+  aitk task approve <task-id> --by <principal> [--expires <iso>] [--json]
+  aitk task request-approval <task-id> [--by <who>] [--expires <iso>] [--json]
+  aitk task publish <task-id> [--approval <id>] [--json]
+  aitk approvals list [--status <s>] [--task <id>] [--json]
+  aitk approvals decide <request-id> --by <principal> [--reject] [--reason <text>] [--expires <iso>] [--json]
+  aitk plan create <task-id> [--json]
+  aitk plan show <task-id> [--json]
 `;
 
 function parseArgs(argv: string[]): {
@@ -74,6 +82,17 @@ async function api(
   return { status: res.status, data };
 }
 
+interface TaskRepositoryRef {
+  repositoryId: string;
+  baseSha: string;
+  targetBranch?: string;
+}
+
+interface ArtifactSummary {
+  kind: string;
+  content?: string;
+}
+
 function requireFlag(flags: Map<string, string>, name: string): string {
   const value = flags.get(name);
   if (!value || value === 'true') {
@@ -85,7 +104,9 @@ function requireFlag(flags: Map<string, string>, name: string): string {
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
   const [command, sub] = argv;
-  const rest = argv.slice(command === 'task' ? 2 : 1);
+  const rest = argv.slice(
+    command === 'task' || command === 'plan' || command === 'approvals' ? 2 : 1,
+  );
   const { flags, positional } = parseArgs(rest);
   const json = flags.has('json');
 
@@ -152,6 +173,137 @@ async function main(): Promise<number> {
         'POST',
         `/v1/tasks/${encodeURIComponent(id)}/cancel`,
       );
+      out(json, data);
+      return 0;
+    }
+    if (sub === 'artifacts') {
+      const id = positional[0];
+      if (!id) throw new Error('task id required');
+      const { data } = await api(
+        'GET',
+        `/v1/tasks/${encodeURIComponent(id)}/artifacts`,
+      );
+      out(json, data);
+      return 0;
+    }
+    if (sub === 'approve') {
+      const id = positional[0];
+      if (!id) throw new Error('task id required');
+      const base = `/v1/tasks/${encodeURIComponent(id)}`;
+      // Bind the approval to the exact verified candidate: read the task for
+      // repository identity and the artifacts for the candidate tree sha.
+      const { data: taskData } = await api('GET', base);
+      const task = (taskData as { task: { repository: TaskRepositoryRef } })
+        .task;
+      const { data: artifactData } = await api('GET', `${base}/artifacts`);
+      const artifacts =
+        (artifactData as { artifacts: ArtifactSummary[] }).artifacts ?? [];
+      const manifest = [...artifacts]
+        .reverse()
+        .map(a => {
+          try {
+            return a.kind === 'verification-manifest' && a.content
+              ? (JSON.parse(a.content) as {
+                  verification?: { status?: string };
+                  repository?: { candidateTreeSha?: string };
+                })
+              : undefined;
+          } catch {
+            return undefined;
+          }
+        })
+        .find(m => m?.verification?.status === 'verified');
+      const candidateTreeSha = manifest?.repository?.candidateTreeSha;
+      if (!candidateTreeSha) {
+        throw new Error('no verified candidate manifest found for task');
+      }
+      const { data } = await api('POST', `${base}/approvals`, {
+        grantedBy: requireFlag(flags, 'by'),
+        candidateTreeSha,
+        repositoryId: task.repository.repositoryId,
+        baseSha: task.repository.baseSha,
+        targetBranch: task.repository.targetBranch,
+        expiresAt:
+          flags.get('expires') ??
+          new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        nonce: flags.get('nonce') ?? crypto.randomUUID(),
+      });
+      out(json, data);
+      return 0;
+    }
+    if (sub === 'request-approval') {
+      const id = positional[0];
+      if (!id) throw new Error('task id required');
+      const body: Record<string, string> = {};
+      const requestedBy = flags.get('by');
+      const expires = flags.get('expires');
+      if (requestedBy) body.requestedBy = requestedBy;
+      if (expires) body.expiresAt = expires;
+      const { data } = await api(
+        'POST',
+        `/v1/tasks/${encodeURIComponent(id)}/approval-requests`,
+        Object.keys(body).length ? body : undefined,
+      );
+      out(json, data);
+      return 0;
+    }
+    if (sub === 'publish') {
+      const id = positional[0];
+      if (!id) throw new Error('task id required');
+      const approvalId = flags.get('approval');
+      const { data } = await api(
+        'POST',
+        `/v1/tasks/${encodeURIComponent(id)}/publish`,
+        approvalId ? { approvalId } : {},
+      );
+      out(json, data);
+      return 0;
+    }
+  }
+
+  if (command === 'approvals') {
+    if (sub === 'list') {
+      const params = new URLSearchParams();
+      if (flags.get('status')) params.set('status', flags.get('status')!);
+      if (flags.get('task')) params.set('taskId', flags.get('task')!);
+      const qs = params.toString();
+      const { data } = await api(
+        'GET',
+        `/v1/approval-requests${qs ? `?${qs}` : ''}`,
+      );
+      out(json, data);
+      return 0;
+    }
+    if (sub === 'decide') {
+      const id = positional[0];
+      if (!id) throw new Error('approval request id required');
+      const { data } = await api(
+        'POST',
+        `/v1/approval-requests/${encodeURIComponent(id)}/decision`,
+        {
+          decision: flags.has('reject') ? 'rejected' : 'approved',
+          decidedBy: requireFlag(flags, 'by'),
+          reason: flags.get('reason'),
+          expiresAt: flags.get('expires'),
+        },
+      );
+      out(json, data);
+      return 0;
+    }
+    throw new Error(`unknown approvals subcommand: ${sub ?? '(none)'}`);
+  }
+
+  if (command === 'plan') {
+    const taskId = positional[0];
+    if (!taskId) throw new Error('task id required');
+    const path = `/v1/tasks/${encodeURIComponent(taskId)}/plan`;
+    if (sub === 'create') {
+      const { data } = await api('POST', path);
+      out(json, data);
+      return 0;
+    }
+    if (sub === 'show') {
+      const { data } = await api('GET', path);
       out(json, data);
       return 0;
     }

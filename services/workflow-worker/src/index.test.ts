@@ -103,12 +103,13 @@ describe('workflow worker vertical slice', () => {
   it('drives a submitted task to verified with a signed manifest', async () => {
     const { controlPlane, worker, req } = makeWorker();
     const { task } = await controlPlane.submitTask(req);
+    const preview = await controlPlane.createPlan(task.taskId);
     const result = await worker.runTask(
       task.taskId,
       new AbortController().signal,
     );
     expect(result.status).toBe('verified');
-    expect(result.planId).toBeTruthy();
+    expect(result.planId).toBe(preview.planId);
     expect(result.agentOutcomes).toHaveLength(7); // analyst, design, implement, test, 2 reviewers, report
     expect(result.manifestId).toBeTruthy();
     expect(result.verificationStatus).toBe('verified');
@@ -116,6 +117,26 @@ describe('workflow worker vertical slice', () => {
     const stored = await controlPlane.getTask(task.taskId);
     expect(stored?.task.status).toBe('verified');
     expect(stored!.events.length).toBeGreaterThan(3);
+
+    // The verified candidate and its manifest are persisted as artifacts so a
+    // later authorized publish can resolve them without the agent workspace.
+    const artifacts = await controlPlane.listArtifacts(task.taskId);
+    const kinds = artifacts.map(a => a.kind);
+    expect(kinds).toContain('candidate-patch');
+    expect(kinds).toContain('verification-manifest');
+    const manifestArtifact = artifacts.find(
+      a => a.kind === 'verification-manifest',
+    );
+    const manifest = JSON.parse(manifestArtifact!.content!) as {
+      candidate: { artifactId: string };
+    };
+    const patch = artifacts.find(
+      a => a.artifactId === manifest.candidate.artifactId,
+    );
+    expect(patch?.kind).toBe('candidate-patch');
+    // The fake model makes no workspace edits, so the diff is empty — the
+    // artifact still exists and is bound to the manifest's artifact id.
+    expect(typeof patch?.content).toBe('string');
   });
 
   it('reports needs_changes when no verification service is configured', async () => {

@@ -191,11 +191,17 @@ describe('createAiToolkitModelPort', () => {
       ...stubModel([{ type: 'text', text: 'never' }]),
       async doGenerate(options) {
         // Simulate a provider honoring the abort signal.
-        await new Promise((_, reject) => {
-          options.abortSignal?.addEventListener('abort', () =>
-            reject(new Error('aborted')),
-          );
-        });
+        // Use a short timeout to avoid hanging if the abort doesn't fire.
+        await Promise.race([
+          new Promise((_, reject) => {
+            options.abortSignal?.addEventListener('abort', () =>
+              reject(new Error('aborted')),
+            );
+          }),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('abort timeout')), 100),
+          ),
+        ]);
         throw new Error('unreachable');
       },
     };

@@ -1,0 +1,108 @@
+import { describe, expect, it } from 'vitest';
+import type { StoredTask } from '@ai-toolkit/control-plane';
+import { createTaskPoller } from './poller';
+
+function deferred<T = unknown>() {
+  let resolve!: (v?: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>(res => {
+    resolve = res as (v?: T | PromiseLike<T>) => void;
+  });
+  return { promise, resolve };
+}
+
+function storeWith(statuses: Record<string, string[]>) {
+  return {
+    async listByStatus(status: string): Promise<StoredTask[]> {
+      return (statuses[status] ?? []).map(taskId => ({
+        task: { taskId, status } as StoredTask['task'],
+        events: [],
+      }));
+    },
+  };
+}
+
+describe('createTaskPoller', () => {
+  it('starts runnable tasks once and does not duplicate in-flight work', async () => {
+    const gate = deferred();
+    const started: string[] = [];
+    const poller = createTaskPoller({
+      store: storeWith({ submitted: ['t1', 't2'] }),
+      runTask: async taskId => {
+        started.push(taskId);
+        await gate.promise;
+      },
+      concurrency: 2,
+    });
+
+    expect(await poller.pollOnce()).toBe(2);
+    expect(started.sort()).toEqual(['t1', 't2']);
+    expect(poller.inFlight()).toBe(2);
+
+    // Second poll while both are in flight starts nothing.
+    expect(await poller.pollOnce()).toBe(0);
+    expect(started).toHaveLength(2);
+
+    gate.resolve();
+    await poller.stop();
+    expect(poller.inFlight()).toBe(0);
+  });
+
+  it('respects the concurrency bound across polls', async () => {
+    const gates: Array<ReturnType<typeof deferred>> = [];
+    const poller = createTaskPoller({
+      store: storeWith({ submitted: ['a', 'b', 'c'] }),
+      runTask: () => {
+        const d = deferred();
+        gates.push(d);
+        return d.promise;
+      },
+      concurrency: 2,
+    });
+
+    expect(await poller.pollOnce()).toBe(2);
+    expect(await poller.pollOnce()).toBe(0); // at capacity
+    gates[0].resolve(); // 'a' finishes; 'b' still running
+    await new Promise(r => setTimeout(r, 10)); // let finally() run
+    expect(await poller.pollOnce()).toBe(1); // one slot freed
+    for (const g of gates.slice(1)) g.resolve();
+    await poller.stop();
+  });
+
+  it('reports runTask errors via onError and keeps polling', async () => {
+    const errors: string[] = [];
+    let calls = 0;
+    const poller = createTaskPoller({
+      store: storeWith({ submitted: ['bad'] }),
+      runTask: async () => {
+        calls++;
+        throw new Error('boom');
+      },
+      onError: (taskId, error) =>
+        errors.push(`${taskId}:${(error as Error).message}`),
+    });
+    await poller.pollOnce();
+    await new Promise(r => setTimeout(r, 10));
+    expect(calls).toBe(1);
+    expect(errors).toEqual(['bad:boom']);
+    expect(poller.inFlight()).toBe(0);
+    await poller.stop();
+  });
+
+  it('stop() aborts in-flight tasks and waits for them', async () => {
+    let aborted = false;
+    const poller = createTaskPoller({
+      store: storeWith({ submitted: ['t1'] }),
+      runTask: (_taskId, signal) =>
+        new Promise<void>(resolve => {
+          signal.addEventListener('abort', () => {
+            aborted = true;
+            resolve();
+          });
+        }),
+    });
+    await poller.pollOnce();
+    await poller.stop();
+    expect(aborted).toBe(true);
+    expect(poller.inFlight()).toBe(0);
+  });
+});

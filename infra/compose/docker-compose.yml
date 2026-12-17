@@ -16,20 +16,22 @@ services:
       timeout: 3s
       retries: 10
 
-  # S3-compatible object storage for immutable artifacts (snapshots, patches,
-  # evidence). Phase 3+; commented until needed.
-  # minio:
-  #   image: minio/minio:latest
-  #   command: server /data --console-address ":9001"
-  #   environment:
-  #     MINIO_ROOT_USER: aitk
-  #     MINIO_ROOT_PASSWORD: aitk-minio
-  #   ports:
-  #     - '9000:9000'
-  #     - '9001:9001'
-  #   volumes:
-  #     - minio-data:/data
+  # S3-compatible object storage for immutable artifacts (repo indexes,
+  # snapshots, patches, evidence). Used via @ai-toolkit/platform-object-store's
+  # S3ObjectStore (endpoint http://localhost:9000, forcePathStyle).
+  minio:
+    image: minio/minio:latest
+    container_name: aitk-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: aitk
+      MINIO_ROOT_PASSWORD: aitk-minio
+    ports:
+      - '9000:9000'
+      - '9001:9001'
+    volumes:
+      - minio-data:/data
 
 volumes:
   postgres-data:
-  # minio-data:
+  minio-data:

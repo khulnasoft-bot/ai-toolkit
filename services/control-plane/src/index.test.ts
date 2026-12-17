@@ -1,8 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import type { SubmitTaskRequest } from '@ai-toolkit/platform-contracts';
-import { createControlPlane } from './control-plane';
+import type {
+  SubmitTaskRequest,
+  VerificationManifest,
+} from '@ai-toolkit/platform-contracts';
+import {
+  createControlPlane,
+  type ApprovalGrantInput,
+  type PublishPort,
+} from './control-plane';
 import { createInMemoryTaskStore } from './in-memory-task-store';
-import { TaskNotFoundError } from './control-plane';
+import {
+  ApprovalRequiredError,
+  ApprovalStateError,
+  PlanCreationConflictError,
+  PublicationStateError,
+  PublicationUnavailableError,
+  TaskNotFoundError,
+} from './control-plane';
 
 const request: SubmitTaskRequest = {
   schemaVersion: '1.0',
@@ -44,6 +58,274 @@ describe('control plane', () => {
     expect(await cp.getTask('task_missing')).toBeUndefined();
     await expect(cp.cancelTask('task_missing')).rejects.toBeInstanceOf(
       TaskNotFoundError,
+    );
+  });
+
+  it('creates and persists a plan without advancing task execution', async () => {
+    const cp = createControlPlane({ store: createInMemoryTaskStore() });
+    const { task, events } = await cp.submitTask(request);
+
+    const plan = await cp.createPlan(task.taskId);
+    const repeated = await cp.createPlan(task.taskId);
+
+    expect(plan.taskId).toBe(task.taskId);
+    expect(await cp.getPlan(task.taskId)).toEqual(plan);
+    expect(repeated.planId).toBe(plan.planId);
+    expect(await cp.getTask(task.taskId)).toMatchObject({
+      task: { status: 'submitted' },
+      events,
+    });
+  });
+
+  it('only creates a new plan for a submitted task', async () => {
+    const cp = createControlPlane({ store: createInMemoryTaskStore() });
+    const { task } = await cp.submitTask(request);
+    await cp.transition(task.taskId, 'validating');
+
+    await expect(cp.createPlan(task.taskId)).rejects.toBeInstanceOf(
+      PlanCreationConflictError,
+    );
+  });
+});
+
+const TREE_SHA = 'b'.repeat(40);
+const PATCH_ARTIFACT_ID = 'art_patch1';
+
+function verifiedManifest(taskId: string): VerificationManifest {
+  return {
+    schemaVersion: '1.0',
+    manifestId: 'ver_1',
+    taskId,
+    repository: {
+      provider: 'github',
+      repositoryId: 'repo_1',
+      baseSha: 'a'.repeat(40),
+      candidateCommitSha: '',
+      candidateTreeSha: TREE_SHA,
+    },
+    candidate: {
+      patchSha256: 'c'.repeat(64),
+      changedPaths: ['src/x.ts'],
+      artifactId: PATCH_ARTIFACT_ID,
+    },
+    checks: [],
+    verification: {
+      status: 'verified',
+      verifiedAt: new Date().toISOString(),
+      verifierIdentity: 'verification-service',
+      policyVersion: 'p1',
+    },
+    signature: { algorithm: 'ed25519', keyId: 'k1', value: 'sig' },
+    publication: {
+      authorized: false,
+      targetBranch: 'main',
+      action: 'create_draft_pull_request',
+    },
+  };
+}
+
+async function driveToVerified(
+  cp: ReturnType<typeof createControlPlane>,
+  taskId: string,
+) {
+  for (const status of [
+    'validating',
+    'queued',
+    'planning',
+    'running',
+    'verifying',
+    'verified',
+  ] as const) {
+    await cp.transition(taskId, status);
+  }
+}
+
+async function seedVerifiedCandidate(
+  cp: ReturnType<typeof createControlPlane>,
+  taskId: string,
+) {
+  await driveToVerified(cp, taskId);
+  await cp.recordArtifact(taskId, {
+    artifactId: PATCH_ARTIFACT_ID,
+    kind: 'candidate-patch',
+    content: 'diff --git a/src/x.ts b/src/x.ts',
+    sha256: 'c'.repeat(64),
+  });
+  await cp.recordArtifact(taskId, {
+    kind: 'verification-manifest',
+    content: JSON.stringify(verifiedManifest(taskId)),
+    metadata: { manifestId: 'ver_1', verificationStatus: 'verified' },
+  });
+}
+
+function approval(
+  overrides: Partial<ApprovalGrantInput> = {},
+): ApprovalGrantInput {
+  return {
+    grantedBy: 'alice',
+    candidateTreeSha: TREE_SHA,
+    repositoryId: 'repo_1',
+    baseSha: 'a'.repeat(40),
+    targetBranch: 'main',
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    nonce: 'nonce-1',
+    ...overrides,
+  };
+}
+
+const okPublisher: PublishPort = {
+  publish: async () => ({
+    ok: true,
+    pr: {
+      prId: 'pr_1',
+      url: 'https://example.test/pr/1',
+      headBranch: 'aitk/task_x',
+      baseBranch: 'main',
+      title: 'draft',
+      draft: true,
+      createdAt: new Date().toISOString(),
+    },
+    auditEventId: 'audit_1',
+  }),
+};
+
+describe('artifacts and publication', () => {
+  it('records and lists task artifacts', async () => {
+    const cp = createControlPlane({ store: createInMemoryTaskStore() });
+    const { task } = await cp.submitTask(request);
+
+    const artifact = await cp.recordArtifact(task.taskId, {
+      kind: 'agent-output',
+      content: 'notes',
+    });
+    expect(artifact.artifactId).toMatch(/^art_/);
+
+    const artifacts = await cp.listArtifacts(task.taskId);
+    expect(artifacts.map(a => a.kind)).toEqual(['agent-output']);
+    expect(
+      (await cp.getTask(task.taskId))?.events.map(e => e.eventType),
+    ).toContain('artifact.created');
+  });
+
+  it('rejects artifact listing for unknown tasks', async () => {
+    const cp = createControlPlane({ store: createInMemoryTaskStore() });
+    await expect(cp.listArtifacts('task_missing')).rejects.toBeInstanceOf(
+      TaskNotFoundError,
+    );
+  });
+
+  it('grants an approval bound to the verified candidate', async () => {
+    const cp = createControlPlane({ store: createInMemoryTaskStore() });
+    const { task } = await cp.submitTask(request);
+    await seedVerifiedCandidate(cp, task.taskId);
+
+    const grant = await cp.grantApproval(task.taskId, approval());
+    expect(grant.taskId).toBe(task.taskId);
+    expect(grant.approvalId).toMatch(/^appr_/);
+    expect(grant.candidateTreeSha).toBe(TREE_SHA);
+  });
+
+  it('rejects approval before a verified candidate exists', async () => {
+    const cp = createControlPlane({ store: createInMemoryTaskStore() });
+    const { task } = await cp.submitTask(request);
+    await expect(
+      cp.grantApproval(task.taskId, approval()),
+    ).rejects.toBeInstanceOf(ApprovalStateError);
+  });
+
+  it('rejects approval bound to a different candidate tree', async () => {
+    const cp = createControlPlane({ store: createInMemoryTaskStore() });
+    const { task } = await cp.submitTask(request);
+    await seedVerifiedCandidate(cp, task.taskId);
+    await expect(
+      cp.grantApproval(
+        task.taskId,
+        approval({ candidateTreeSha: 'd'.repeat(40) }),
+      ),
+    ).rejects.toBeInstanceOf(ApprovalStateError);
+  });
+
+  it('publishes a verified candidate end-to-end to completed', async () => {
+    const cp = createControlPlane({
+      store: createInMemoryTaskStore(),
+      publisher: okPublisher,
+      repositoryPathFor: () => '/repos/svc',
+    });
+    const { task } = await cp.submitTask(request);
+    await seedVerifiedCandidate(cp, task.taskId);
+    await cp.grantApproval(task.taskId, approval());
+
+    const result = await cp.publish(task.taskId);
+    expect(result.ok).toBe(true);
+
+    const stored = await cp.getTask(task.taskId);
+    expect(stored?.task.status).toBe('completed');
+    expect(stored!.events.map(e => e.eventType)).toContain('draft_pr.created');
+  });
+
+  it('requires an approval when the task policy mandates one', async () => {
+    const cp = createControlPlane({
+      store: createInMemoryTaskStore(),
+      publisher: okPublisher,
+      repositoryPathFor: () => '/repos/svc',
+    });
+    const { task } = await cp.submitTask(request);
+    await seedVerifiedCandidate(cp, task.taskId);
+
+    await expect(cp.publish(task.taskId)).rejects.toBeInstanceOf(
+      ApprovalRequiredError,
+    );
+    // The task stays verified so a later approved attempt can proceed.
+    expect((await cp.getTask(task.taskId))?.task.status).toBe('verified');
+  });
+
+  it('keeps the task awaiting authorization when the publisher rejects', async () => {
+    const rejecting: PublishPort = {
+      publish: async () => ({ ok: false, reason: 'manifest_expired' }),
+    };
+    const cp = createControlPlane({
+      store: createInMemoryTaskStore(),
+      publisher: rejecting,
+      repositoryPathFor: () => '/repos/svc',
+    });
+    const { task } = await cp.submitTask(request);
+    await seedVerifiedCandidate(cp, task.taskId);
+    await cp.grantApproval(task.taskId, approval());
+
+    const result = await cp.publish(task.taskId);
+    expect(result).toEqual({ ok: false, reason: 'manifest_expired' });
+    const stored = await cp.getTask(task.taskId);
+    expect(stored?.task.status).toBe('awaiting_publication_authorization');
+    expect(stored!.events.map(e => e.eventType)).toContain(
+      'publication.rejected',
+    );
+  });
+
+  it('fails closed when no publisher is configured', async () => {
+    const cp = createControlPlane({ store: createInMemoryTaskStore() });
+    const { task } = await cp.submitTask(request);
+    await seedVerifiedCandidate(cp, task.taskId);
+    await expect(cp.publish(task.taskId)).rejects.toBeInstanceOf(
+      PublicationUnavailableError,
+    );
+  });
+
+  it('rejects publish without a verified candidate or in wrong state', async () => {
+    const cp = createControlPlane({
+      store: createInMemoryTaskStore(),
+      publisher: okPublisher,
+      repositoryPathFor: () => '/repos/svc',
+    });
+    const { task } = await cp.submitTask(request);
+    await expect(cp.publish(task.taskId)).rejects.toBeInstanceOf(
+      PublicationStateError,
+    );
+
+    await seedVerifiedCandidate(cp, task.taskId);
+    await cp.grantApproval(task.taskId, approval());
+    await cp.publish(task.taskId); // completes; second publish must fail
+    await expect(cp.publish(task.taskId)).rejects.toBeInstanceOf(
+      PublicationStateError,
     );
   });
 });

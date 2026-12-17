@@ -34,7 +34,8 @@
     }
   },
   "dependencies": {
-    "@ai-toolkit/platform-contracts": "workspace:*"
+    "@ai-toolkit/platform-contracts": "workspace:*",
+    "@ai-toolkit/platform-model-adapters": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "20.17.24",

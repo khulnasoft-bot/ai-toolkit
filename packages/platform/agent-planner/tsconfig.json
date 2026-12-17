@@ -5,14 +5,13 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "exclude": [
-    "dist",
-    "node_modules",
-    "tsup.config.ts"
-  ],
+  "exclude": ["dist", "node_modules", "tsup.config.ts"],
   "references": [
     {
       "path": "../contracts"
+    },
+    {
+      "path": "../model-adapters"
     }
   ]
 }

@@ -1,0 +1,361 @@
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+import type {
+  SubmitTaskRequest,
+  VerificationManifest,
+} from '@ai-toolkit/platform-contracts';
+import {
+  createControlPlane,
+  createInMemoryTaskStore,
+  type ApprovalGrantInput,
+  type ControlPlaneOptions,
+  type PublishPort,
+} from '@ai-toolkit/control-plane';
+import { createApiServer } from './server';
+
+const request: SubmitTaskRequest = {
+  schemaVersion: '1.0',
+  projectId: 'proj_1',
+  repository: {
+    repositoryId: 'repo_1',
+    provider: 'github',
+    owner: 'acme',
+    name: 'service',
+    baseSha: 'a'.repeat(40),
+  },
+  objective: 'Add correlation IDs',
+  acceptanceCriteria: [
+    { id: 'AC-1', description: 'IDs propagate', verification: 'unit_test' },
+  ],
+};
+
+const servers: ReturnType<typeof createApiServer>[] = [];
+
+async function startApi(options: Partial<ControlPlaneOptions> = {}) {
+  const controlPlane = createControlPlane({
+    store: createInMemoryTaskStore(),
+    ...options,
+  });
+  const server = createApiServer({ controlPlane });
+  servers.push(server);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address() as AddressInfo;
+  return {
+    controlPlane,
+    url: `http://127.0.0.1:${address.port}`,
+  };
+}
+
+afterEach(async () => {
+  await Promise.all(
+    servers.splice(0).map(
+      server =>
+        new Promise<void>((resolve, reject) => {
+          server.close(error => (error ? reject(error) : resolve()));
+        }),
+    ),
+  );
+});
+
+describe('plan API', () => {
+  it('creates and retrieves a task plan without starting the task', async () => {
+    const { controlPlane, url } = await startApi();
+    const { task } = await controlPlane.submitTask(request);
+
+    const missingResponse = await fetch(`${url}/v1/tasks/${task.taskId}/plan`);
+    expect(missingResponse.status).toBe(404);
+
+    const createResponse = await fetch(`${url}/v1/tasks/${task.taskId}/plan`, {
+      method: 'POST',
+    });
+    expect(createResponse.status).toBe(201);
+    const created = (await createResponse.json()) as {
+      plan: { planId: string; taskId: string };
+    };
+
+    const getResponse = await fetch(`${url}/v1/tasks/${task.taskId}/plan`);
+    expect(getResponse.status).toBe(200);
+    const fetched = (await getResponse.json()) as {
+      plan: { planId: string; taskId: string };
+    };
+    expect(fetched.plan).toEqual(created.plan);
+    expect((await controlPlane.getTask(task.taskId))?.task.status).toBe(
+      'submitted',
+    );
+  });
+
+  it('returns conflict when creating a plan after task execution starts', async () => {
+    const { controlPlane, url } = await startApi();
+    const { task } = await controlPlane.submitTask(request);
+    await controlPlane.transition(task.taskId, 'validating');
+
+    const response = await fetch(`${url}/v1/tasks/${task.taskId}/plan`, {
+      method: 'POST',
+    });
+    expect(response.status).toBe(409);
+  });
+});
+
+const TREE_SHA = 'b'.repeat(40);
+const PATCH_ARTIFACT_ID = 'art_patch1';
+
+function verifiedManifest(taskId: string): VerificationManifest {
+  return {
+    schemaVersion: '1.0',
+    manifestId: 'ver_1',
+    taskId,
+    repository: {
+      provider: 'github',
+      repositoryId: 'repo_1',
+      baseSha: 'a'.repeat(40),
+      candidateCommitSha: '',
+      candidateTreeSha: TREE_SHA,
+    },
+    candidate: {
+      patchSha256: 'c'.repeat(64),
+      changedPaths: ['src/x.ts'],
+      artifactId: PATCH_ARTIFACT_ID,
+    },
+    checks: [],
+    verification: {
+      status: 'verified',
+      verifiedAt: new Date().toISOString(),
+      verifierIdentity: 'verification-service',
+      policyVersion: 'p1',
+    },
+    signature: { algorithm: 'ed25519', keyId: 'k1', value: 'sig' },
+    publication: {
+      authorized: false,
+      targetBranch: 'main',
+      action: 'create_draft_pull_request',
+    },
+  };
+}
+
+const okPublisher: PublishPort = {
+  publish: async () => ({
+    ok: true,
+    pr: {
+      prId: 'pr_1',
+      url: 'https://example.test/pr/1',
+      headBranch: 'aitk/task_x',
+      baseBranch: 'main',
+      title: 'draft',
+      draft: true,
+      createdAt: new Date().toISOString(),
+    },
+    auditEventId: 'audit_1',
+  }),
+};
+
+async function seedVerified(
+  controlPlane: ReturnType<typeof createControlPlane>,
+  taskId: string,
+) {
+  for (const status of [
+    'validating',
+    'queued',
+    'planning',
+    'running',
+    'verifying',
+    'verified',
+  ] as const) {
+    await controlPlane.transition(taskId, status);
+  }
+  await controlPlane.recordArtifact(taskId, {
+    artifactId: PATCH_ARTIFACT_ID,
+    kind: 'candidate-patch',
+    content: 'diff --git a/src/x.ts b/src/x.ts',
+  });
+  await controlPlane.recordArtifact(taskId, {
+    kind: 'verification-manifest',
+    content: JSON.stringify(verifiedManifest(taskId)),
+  });
+}
+
+const approvalBody: ApprovalGrantInput = {
+  grantedBy: 'alice',
+  candidateTreeSha: TREE_SHA,
+  repositoryId: 'repo_1',
+  baseSha: 'a'.repeat(40),
+  targetBranch: 'main',
+  expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  nonce: 'nonce-1',
+};
+
+describe('task event stream', () => {
+  it('replays stored events then streams new ones over SSE', async () => {
+    const { controlPlane, url } = await startApi();
+    const { task } = await controlPlane.submitTask(request);
+    await controlPlane.transition(task.taskId, 'validating');
+    await controlPlane.transition(task.taskId, 'queued');
+    await controlPlane.transition(task.taskId, 'planning');
+
+    const res = await fetch(`${url}/v1/tasks/${task.taskId}/events/stream`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('text/event-stream');
+
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && !buf.includes('task.planned')) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+    }
+    await reader.cancel();
+
+    expect(buf).toContain('event: task.submitted');
+    expect(buf).toContain('event: task.validated');
+    expect(buf).toContain('event: task.planned');
+  });
+
+  it('returns 404 for an unknown task stream', async () => {
+    const { url } = await startApi();
+    const res = await fetch(`${url}/v1/tasks/task_nope/events/stream`);
+    expect(res.status).toBe(404);
+  });
+});
+
+describe('publication API', () => {
+  it('lists artifacts for a task', async () => {
+    const { controlPlane, url } = await startApi();
+    const { task } = await controlPlane.submitTask(request);
+    await controlPlane.recordArtifact(task.taskId, {
+      kind: 'agent-output',
+      content: 'notes',
+    });
+
+    const res = await fetch(`${url}/v1/tasks/${task.taskId}/artifacts`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { artifacts: { kind: string }[] };
+    expect(body.artifacts.map(a => a.kind)).toEqual(['agent-output']);
+  });
+
+  it('grants an approval and publishes the verified candidate', async () => {
+    const { controlPlane, url } = await startApi({
+      publisher: okPublisher,
+      repositoryPathFor: () => '/repos/svc',
+    });
+    const { task } = await controlPlane.submitTask(request);
+    await seedVerified(controlPlane, task.taskId);
+
+    const approvalRes = await fetch(
+      `${url}/v1/tasks/${task.taskId}/approvals`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(approvalBody),
+      },
+    );
+    expect(approvalRes.status).toBe(201);
+    const { approval } = (await approvalRes.json()) as {
+      approval: { approvalId: string };
+    };
+    expect(approval.approvalId).toMatch(/^appr_/);
+
+    const publishRes = await fetch(`${url}/v1/tasks/${task.taskId}/publish`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ approvalId: approval.approvalId }),
+    });
+    expect(publishRes.status).toBe(200);
+    const published = (await publishRes.json()) as { pr: { draft: true } };
+    expect(published.pr.draft).toBe(true);
+    expect((await controlPlane.getTask(task.taskId))?.task.status).toBe(
+      'completed',
+    );
+  });
+
+  it('rejects publish when approval is required but missing', async () => {
+    const { controlPlane, url } = await startApi({
+      publisher: okPublisher,
+      repositoryPathFor: () => '/repos/svc',
+    });
+    const { task } = await controlPlane.submitTask(request);
+    await seedVerified(controlPlane, task.taskId);
+
+    const res = await fetch(`${url}/v1/tasks/${task.taskId}/publish`, {
+      method: 'POST',
+    });
+    expect(res.status).toBe(409);
+  });
+
+  it('reports publication unavailable when no publisher is configured', async () => {
+    const { controlPlane, url } = await startApi();
+    const { task } = await controlPlane.submitTask(request);
+    await seedVerified(controlPlane, task.taskId);
+    await controlPlane.grantApproval(task.taskId, approvalBody);
+
+    const res = await fetch(`${url}/v1/tasks/${task.taskId}/publish`, {
+      method: 'POST',
+    });
+    expect(res.status).toBe(503);
+  });
+});
+
+describe('approval request API', () => {
+  it('creates, lists, decides and publishes via approval requests', async () => {
+    const { controlPlane, url } = await startApi({
+      publisher: okPublisher,
+      repositoryPathFor: () => '/repos/svc',
+    });
+    const { task } = await controlPlane.submitTask(request);
+    await seedVerified(controlPlane, task.taskId);
+
+    // Publish without approval → 409 and a durable pending request exists.
+    const rejected = await fetch(`${url}/v1/tasks/${task.taskId}/publish`, {
+      method: 'POST',
+    });
+    expect(rejected.status).toBe(409);
+
+    const listRes = await fetch(
+      `${url}/v1/approval-requests?status=pending&taskId=${task.taskId}`,
+    );
+    expect(listRes.status).toBe(200);
+    const { requests } = (await listRes.json()) as {
+      requests: { requestId: string; candidateTreeSha: string }[];
+    };
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.candidateTreeSha).toBe(TREE_SHA);
+
+    // Approve the request → fully bound approval granted.
+    const decisionRes = await fetch(
+      `${url}/v1/approval-requests/${requests[0]!.requestId}/decision`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'approved', decidedBy: 'alice' }),
+      },
+    );
+    expect(decisionRes.status).toBe(200);
+    const { request: decided } = (await decisionRes.json()) as {
+      request: { status: string; approvalId?: string };
+    };
+    expect(decided.status).toBe('approved');
+    expect(decided.approvalId).toMatch(/^appr_/);
+
+    // Publish now succeeds using the granted approval.
+    const publishRes = await fetch(`${url}/v1/tasks/${task.taskId}/publish`, {
+      method: 'POST',
+    });
+    expect(publishRes.status).toBe(200);
+  });
+
+  it('returns 404 deciding an unknown request and 400 on bad decision', async () => {
+    const { url } = await startApi();
+
+    const missing = await fetch(
+      `${url}/v1/approval-requests/apreq_nope/decision`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'approved', decidedBy: 'a' }),
+      },
+    );
+    expect(missing.status).toBe(404);
+  });
+});

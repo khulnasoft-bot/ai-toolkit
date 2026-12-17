@@ -4,6 +4,7 @@
   "exclude": ["dist", "node_modules", "tsup.config.ts"],
   "references": [
     { "path": "../../packages/platform/contracts" },
+    { "path": "../../packages/platform/object-store" },
     { "path": "../../packages/platform/repo-index" }
   ]
 }

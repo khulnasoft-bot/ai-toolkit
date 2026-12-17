@@ -10,6 +10,7 @@ export interface WorkflowDefinition {
 }
 
 export type WorkflowRunStatus =
+  | 'pending'
   | 'running'
   | 'waiting'
   | 'completed'

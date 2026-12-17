@@ -34,22 +34,25 @@
     }
   },
   "dependencies": {
-    "@ai-toolkit/platform-contracts": "workspace:*",
-    "@ai-toolkit/platform-domain": "workspace:*",
+    "@ai-toolkit/control-plane": "workspace:*",
+    "@ai-toolkit/durable-workflow-engine": "workspace:*",
     "@ai-toolkit/platform-agent-planner": "workspace:*",
     "@ai-toolkit/platform-agent-runtime": "workspace:*",
+    "@ai-toolkit/platform-contracts": "workspace:*",
+    "@ai-toolkit/platform-domain": "workspace:*",
     "@ai-toolkit/platform-model-adapters": "workspace:*",
     "@ai-toolkit/platform-model-router": "workspace:*",
+    "@ai-toolkit/platform-sandbox": "workspace:*",
     "@ai-toolkit/platform-tool-registry": "workspace:*",
     "@ai-toolkit/platform-workflow": "workspace:*",
-    "@ai-toolkit/control-plane": "workspace:*",
-    "@ai-toolkit/platform-sandbox": "workspace:*",
     "@ai-toolkit/platform-workspace-tools": "workspace:*",
-    "@ai-toolkit/verification-service": "workspace:*"
+    "@ai-toolkit/verification-service": "workspace:*",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/node": "20.17.24",
     "@khulnasoft/ai-tsconfig": "workspace:*",
+    "@types/node": "20.17.24",
+    "@types/pg": "^8.23.1",
     "del-cli": "^5.1.0",
     "tsup": "^8",
     "typescript": "5.8.3"
