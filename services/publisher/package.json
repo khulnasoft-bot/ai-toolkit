@@ -36,11 +36,13 @@
   "dependencies": {
     "@ai-toolkit/platform-contracts": "workspace:*",
     "@ai-toolkit/platform-sandbox": "workspace:*",
-    "@ai-toolkit/verification-service": "workspace:*"
+    "@ai-toolkit/verification-service": "workspace:*",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/node": "20.17.24",
     "@khulnasoft/ai-tsconfig": "workspace:*",
+    "@types/node": "20.17.24",
+    "@types/pg": "^8.23.1",
     "del-cli": "^5.1.0",
     "tsup": "^8",
     "typescript": "5.8.3"

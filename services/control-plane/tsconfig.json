@@ -3,6 +3,7 @@
   "compilerOptions": { "composite": true, "rootDir": "src", "outDir": "dist" },
   "exclude": ["dist", "node_modules", "tsup.config.ts"],
   "references": [
+    { "path": "../../packages/platform/agent-planner" },
     { "path": "../../packages/platform/contracts" },
     { "path": "../../packages/platform/domain" }
   ]

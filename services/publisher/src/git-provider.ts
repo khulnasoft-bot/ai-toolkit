@@ -1,17 +1,10 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { createId } from '@ai-toolkit/platform-contracts';
+import { createCandidateWorktree } from './candidate-worktree';
 import type { DraftPr, GitProviderPort } from './types';
 
 const execFileAsync = promisify(execFile);
-
-async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', args, { cwd });
-  return stdout.trim();
-}
 
 async function gitRaw(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, { cwd });
@@ -24,8 +17,8 @@ async function gitRaw(cwd: string, args: string[]): Promise<string> {
  * staged tree hash, confirms the remote base branch still points at the
  * pinned base, commits, and pushes to `remoteName` (default 'origin')
  * without force. It records a draft-PR object locally — it does NOT create a
- * real remote pull request. Production uses a GitHub App adapter behind the
- * same port.
+ * real remote pull request. Production uses `createGitHubProvider` behind
+ * the same port.
  */
 export function createLocalGitProvider(
   options: { remoteName?: string } = {},
@@ -42,33 +35,15 @@ export function createLocalGitProvider(
       body,
       patch,
     }) {
-      const workDir = await mkdtemp(join(tmpdir(), 'aitk-publish-'));
-      const wt = join(workDir, 'wt');
+      const wt = await createCandidateWorktree({
+        repositoryPath,
+        headBranch,
+        baseSha,
+        patch,
+        expectedTreeSha,
+        title,
+      });
       try {
-        // Materialize at the pinned commit, never a moved branch head.
-        await git(repositoryPath, ['worktree', 'add', '--detach', wt, baseSha]);
-        if (patch) {
-          const patchFile = join(workDir, 'candidate.patch');
-          await writeFile(patchFile, patch);
-          // --index stages the patch atomically so the index and working
-          // tree both reflect the candidate before write-tree/commit.
-          await git(wt, [
-            'apply',
-            '--index',
-            '--whitespace=nowarn',
-            patchFile,
-          ]);
-        }
-        await git(wt, ['add', '-A']);
-        // Defense in depth: the staged tree must equal the verified candidate.
-        if (expectedTreeSha) {
-          const treeSha = await git(wt, ['write-tree']);
-          if (treeSha !== expectedTreeSha) {
-            throw new Error(
-              `candidate tree mismatch: expected ${expectedTreeSha}, got ${treeSha}`,
-            );
-          }
-        }
         // The remote base must not have moved since verification.
         const lsRemote = await gitRaw(repositoryPath, [
           'ls-remote',
@@ -81,18 +56,15 @@ export function createLocalGitProvider(
             `remote base changed: ${baseBranch} is ${remoteBaseSha}, expected ${baseSha}`,
           );
         }
-        await git(wt, ['checkout', '-b', headBranch]);
-        await git(wt, [
-          '-c',
-          'user.email=publisher@aitk.local',
-          '-c',
-          'user.name=aitk-publisher',
-          'commit',
-          '-qm',
-          title,
-        ]);
+        await wt.commit();
         // Plain push — never force.
-        await git(wt, ['push', remote, `${headBranch}:${headBranch}`]);
+        await execFileAsync('git', [
+          '-C',
+          wt.path,
+          'push',
+          remote,
+          `${headBranch}:${headBranch}`,
+        ]);
         return {
           prId: createId('pr'),
           headBranch,
@@ -102,10 +74,7 @@ export function createLocalGitProvider(
           createdAt: new Date().toISOString(),
         } satisfies DraftPr;
       } finally {
-        await git(repositoryPath, ['worktree', 'remove', '--force', wt]).catch(
-          () => undefined,
-        );
-        await rm(workDir, { force: true, recursive: true });
+        await wt.dispose();
       }
     },
   };

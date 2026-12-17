@@ -199,9 +199,12 @@ export function createPublisher(options: PublisherOptions): Publisher {
         );
       }
       // 7. Independent recompute: apply the patch to a clean worktree at the
-      //    pinned base SHA — never the agent-owned workspace.
+      //    pinned base SHA — never the agent-owned workspace. The workspace id
+      //    is unique per attempt: concurrent publishes of the same manifest
+      //    must not collide on the worktree path before replay protection runs.
+      const publicationId = createId(ID_PREFIXES.publication);
       const verifyWs = await workspaceBackend.create({
-        workspaceId: `publish-${manifest.manifestId}`,
+        workspaceId: `publish-${publicationId}`,
         repositoryPath,
         baseSha: manifest.repository.baseSha,
       });
@@ -251,8 +254,12 @@ export function createPublisher(options: PublisherOptions): Publisher {
       }
       // 9. Atomic reservations: a manifest/approval can never authorize two
       //    publications, even across concurrent publisher processes.
-      const publicationId = createId(ID_PREFIXES.publication);
-      if (!(await replayProtection.reserveManifest(manifest.manifestId, publicationId))) {
+      if (
+        !(await replayProtection.reserveManifest(
+          manifest.manifestId,
+          publicationId,
+        ))
+      ) {
         return reject('manifest_replay');
       }
       if (approval) {
@@ -283,6 +290,7 @@ export function createPublisher(options: PublisherOptions): Publisher {
             'Auto-generated draft PR. Review and merge are manual.',
           ].join('\n'),
           patch: candidatePatch,
+          repository: task.repository,
         });
         await replayProtection.completePublication(publicationId);
         return {

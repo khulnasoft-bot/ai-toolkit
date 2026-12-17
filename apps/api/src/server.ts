@@ -5,13 +5,26 @@ import {
   type ServerResponse,
 } from 'node:http';
 import type { ControlPlane } from '@ai-toolkit/control-plane';
-import { TaskNotFoundError } from '@ai-toolkit/control-plane';
+import {
+  ApprovalRequiredError,
+  ApprovalStateError,
+  PlanCreationConflictError,
+  PublicationStateError,
+  PublicationUnavailableError,
+  TaskNotFoundError,
+  VerifiedCandidateNotFoundError,
+} from '@ai-toolkit/control-plane';
 import {
   ConcurrencyConflictError,
   InvalidTransitionError,
   ValidationError,
 } from '@ai-toolkit/platform-domain';
-import type { SubmitTaskRequest } from '@ai-toolkit/platform-contracts';
+import type { ApprovalGrantInput } from '@ai-toolkit/control-plane';
+import {
+  isTerminalTaskStatus,
+  type EventEnvelope,
+  type SubmitTaskRequest,
+} from '@ai-toolkit/platform-contracts';
 
 export interface ApiServerOptions {
   controlPlane: ControlPlane;
@@ -71,6 +84,75 @@ function isAuthorized(
   return header === `Bearer ${token}`;
 }
 
+const SSE_POLL_MS = 500;
+const SSE_HEARTBEAT_MS = 15_000;
+
+/**
+ * Server-Sent Events stream of a task's domain events (blueprint `09` §1).
+ * Replays stored events, then polls the task store for appends until the task
+ * reaches a terminal status or the client disconnects.
+ */
+async function streamTaskEvents(
+  req: IncomingMessage,
+  res: ServerResponse,
+  controlPlane: ControlPlane,
+  taskId: string,
+): Promise<void> {
+  const stored = await controlPlane.getTask(taskId);
+  if (!stored) throw new TaskNotFoundError(taskId);
+
+  res.writeHead(200, {
+    'content-type': 'text/event-stream',
+    'cache-control': 'no-cache',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+
+  let closed = false;
+  let cursor = 0;
+  const write = (chunk: string) => {
+    if (!closed) res.write(chunk);
+  };
+  const sendEvent = (event: EventEnvelope) =>
+    write(`event: ${event.eventType}\ndata: ${JSON.stringify(event)}\n\n`);
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(poll);
+    clearInterval(beat);
+    res.end();
+  };
+
+  for (const event of stored.events) sendEvent(event);
+  cursor = stored.events.length;
+
+  const poll = setInterval(() => {
+    void (async () => {
+      try {
+        const current = await controlPlane.getTask(taskId);
+        if (!current) {
+          write('event: error\ndata: {"message":"task not found"}\n\n');
+          cleanup();
+          return;
+        }
+        for (; cursor < current.events.length; cursor++) {
+          sendEvent(current.events[cursor]);
+        }
+        if (isTerminalTaskStatus(current.task.status)) {
+          write('event: end\ndata: {}\n\n');
+          cleanup();
+        }
+      } catch {
+        // Transient store error — keep streaming; next poll retries.
+      }
+    })();
+  }, SSE_POLL_MS);
+  const beat = setInterval(() => write(': ping\n\n'), SSE_HEARTBEAT_MS);
+  beat.unref?.();
+
+  req.on('close', cleanup);
+}
+
 export function createApiServer(options: ApiServerOptions): Server {
   const { controlPlane } = options;
   const maxBody = options.maxBodyBytes ?? MAX_BODY_BYTES;
@@ -119,7 +201,7 @@ export function createApiServer(options: ApiServerOptions): Server {
       }
 
       const taskMatch = path.match(
-        /^\/v1\/tasks\/([^/]+)(\/(events|cancel))?$/,
+        /^\/v1\/tasks\/([^/]+)(\/(events\/stream|events|cancel|plan|artifacts|approvals|publish))?$/,
       );
       if (taskMatch) {
         const taskId = decodeURIComponent(taskMatch[1]);
@@ -137,9 +219,61 @@ export function createApiServer(options: ApiServerOptions): Server {
           return send(res, 200, { events: stored.events });
         }
 
+        if (req.method === 'GET' && sub === 'events/stream') {
+          await streamTaskEvents(req, res, controlPlane, taskId);
+          return;
+        }
+
         if (req.method === 'POST' && sub === 'cancel') {
           const stored = await controlPlane.cancelTask(taskId);
           return send(res, 200, { task: stored.task });
+        }
+
+        if (req.method === 'POST' && sub === 'plan') {
+          const plan = await controlPlane.createPlan(taskId);
+          return send(res, 201, { plan });
+        }
+
+        if (req.method === 'GET' && sub === 'plan') {
+          const plan = await controlPlane.getPlan(taskId);
+          if (!plan) {
+            return sendError(res, 404, 'not_found', 'plan not found');
+          }
+          return send(res, 200, { plan });
+        }
+
+        if (req.method === 'GET' && sub === 'artifacts') {
+          const artifacts = await controlPlane.listArtifacts(taskId);
+          return send(res, 200, { artifacts });
+        }
+
+        if (req.method === 'POST' && sub === 'approvals') {
+          const body = (await readBody(req, maxBody)) as ApprovalGrantInput;
+          const approval = await controlPlane.grantApproval(taskId, body);
+          return send(res, 201, { approval });
+        }
+
+        if (req.method === 'POST' && sub === 'publish') {
+          const body = ((await readBody(req, maxBody)) ?? {}) as {
+            approvalId?: string;
+          };
+          const result = await controlPlane.publish(taskId, {
+            approvalId: body.approvalId,
+          });
+          if (!result.ok) {
+            return sendError(
+              res,
+              409,
+              'publication_rejected',
+              result.detail
+                ? `${result.reason}: ${result.detail}`
+                : result.reason,
+            );
+          }
+          return send(res, 200, {
+            pr: result.pr,
+            auditEventId: result.auditEventId,
+          });
         }
       }
 
@@ -147,6 +281,20 @@ export function createApiServer(options: ApiServerOptions): Server {
     } catch (error) {
       if (error instanceof TaskNotFoundError) {
         return sendError(res, 404, 'not_found', error.message);
+      }
+      if (error instanceof PlanCreationConflictError) {
+        return sendError(res, 409, 'conflict', error.message);
+      }
+      if (error instanceof PublicationUnavailableError) {
+        return sendError(res, 503, 'publication_unavailable', error.message);
+      }
+      if (
+        error instanceof PublicationStateError ||
+        error instanceof ApprovalStateError ||
+        error instanceof ApprovalRequiredError ||
+        error instanceof VerifiedCandidateNotFoundError
+      ) {
+        return sendError(res, 409, 'conflict', error.message);
       }
       if (error instanceof ValidationError) {
         return sendError(res, 400, 'validation_error', error.message);

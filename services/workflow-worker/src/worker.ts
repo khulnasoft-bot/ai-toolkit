@@ -8,7 +8,6 @@ import {
   createHeuristicPlanner,
   type PlanGraph,
   type PlanStep,
-  topoSort,
 } from '@ai-toolkit/platform-agent-planner';
 import {
   createAgentRuntime,
@@ -36,7 +35,14 @@ import type { VerificationService } from '@ai-toolkit/verification-service';
 import type {
   WorkflowDefinitionImpl,
   WorkflowEngine,
+  WorkflowManifest,
+  WorkflowRun,
 } from '@ai-toolkit/platform-workflow';
+import {
+  buildTaskExecutionManifest,
+  groupPlanLevels,
+  type PlanLevelExecutorHandle,
+} from './plan-level-handler';
 
 export interface WorkerLease {
   leaseId: string;
@@ -46,11 +52,11 @@ export interface WorkerLease {
 }
 
 export interface LeaseManager {
-  acquire(taskId: string, ttlMs?: number): WorkerLease;
-  heartbeat(lease: WorkerLease, ttlMs?: number): WorkerLease;
+  acquire(taskId: string, ttlMs?: number): Promise<WorkerLease>;
+  heartbeat(lease: WorkerLease, ttlMs?: number): Promise<WorkerLease>;
   /** Throws if the lease is stale (fencing token superseded or expired). */
-  assertCurrent(lease: WorkerLease): void;
-  release(lease: WorkerLease): void;
+  assertCurrent(lease: WorkerLease): Promise<void>;
+  release(lease: WorkerLease): Promise<void>;
 }
 
 /** In-memory lease manager with monotonically increasing fencing tokens. */
@@ -60,7 +66,7 @@ export function createLeaseManager(
   const leases = new Map<string, WorkerLease & { fencingToken: number }>();
   const tokens = new Map<string, number>();
   return {
-    acquire(taskId, ttlMs = 60_000) {
+    async acquire(taskId, ttlMs = 60_000) {
       const fencingToken = (tokens.get(taskId) ?? 0) + 1;
       tokens.set(taskId, fencingToken);
       const lease: WorkerLease = {
@@ -72,7 +78,7 @@ export function createLeaseManager(
       leases.set(taskId, lease);
       return lease;
     },
-    heartbeat(lease, ttlMs = 60_000) {
+    async heartbeat(lease, ttlMs = 60_000) {
       const current = leases.get(lease.taskId);
       if (!current || current.fencingToken !== lease.fencingToken) {
         throw new Error(`stale lease for task ${lease.taskId}`);
@@ -80,7 +86,7 @@ export function createLeaseManager(
       current.expiresAt = new Date(now().getTime() + ttlMs).toISOString();
       return { ...current };
     },
-    assertCurrent(lease) {
+    async assertCurrent(lease) {
       const current = leases.get(lease.taskId);
       if (!current || current.fencingToken !== lease.fencingToken) {
         throw new Error(`stale fencing token for task ${lease.taskId}`);
@@ -89,7 +95,7 @@ export function createLeaseManager(
         throw new Error(`lease expired for task ${lease.taskId}`);
       }
     },
-    release(lease) {
+    async release(lease) {
       const current = leases.get(lease.taskId);
       if (current && current.fencingToken === lease.fencingToken) {
         leases.delete(lease.taskId);
@@ -98,9 +104,49 @@ export function createLeaseManager(
   };
 }
 
+/**
+ * Structural port over the durable Postgres workflow engine
+ * (`@ai-toolkit/durable-workflow-engine`). Defined here so the worker does
+ * not depend on the service package; the composition root injects the real
+ * engine when `DATABASE_URL` is set.
+ */
+export interface DurableWorkflowEngine {
+  start(
+    manifest: WorkflowManifest,
+    input: unknown,
+    opts: { taskId: string; runId?: string },
+  ): Promise<WorkflowRun>;
+  drive(runId: string): Promise<WorkflowRun>;
+  get(runId: string): Promise<WorkflowRun | undefined>;
+  requestCancel(runId: string): Promise<void>;
+}
+
+/**
+ * Memo store for completed agent assignments (`agent_runs.idempotency_key`).
+ * When provided, re-executed plan steps replay stored outcomes instead of
+ * re-calling the model.
+ */
+export interface AgentRunMemo {
+  findCompleted(idempotencyKey: string): Promise<unknown>;
+  recordCompleted(
+    idempotencyKey: string,
+    outcome: unknown,
+    meta?: { taskStepId?: string; role?: string; modelRef?: string },
+  ): Promise<void>;
+}
+
 export interface WorkerDeps {
   controlPlane: ControlPlane;
   engine: WorkflowEngine;
+  /** Durable Postgres engine; when set, plans execute as pinned manifests
+   *  (survives worker crashes) instead of in-memory closures. */
+  durableEngine?: DurableWorkflowEngine;
+  /** Required when `durableEngine` is set: the versioned
+   *  `plan_level_executor` handler handle whose `handler` must be registered
+   *  in the engine's StepHandlerRegistry. */
+  planLevelExecutor?: PlanLevelExecutorHandle;
+  /** Agent-run memoization store (e.g. Postgres agent_runs). */
+  agentRunMemo?: AgentRunMemo;
   /** Model ports keyed by modelRef; router picks among registered descriptors. */
   models: Record<string, ModelPort>;
   router?: ModelRouter;
@@ -198,19 +244,16 @@ export function createWorkflowWorker(deps: WorkerDeps) {
       await deps.controlPlane.transition(taskId, to, payload);
     };
 
-    const lease = leases.acquire(taskId);
+    const lease = await leases.acquire(taskId);
     const heartbeat = setInterval(() => {
-      try {
-        leases.heartbeat(lease);
-      } catch {
-        // lease lost; the fencing check at result-application time will catch it
-      }
+      // lease lost; the fencing check at result-application time will catch it
+      void leases.heartbeat(lease).catch(() => undefined);
     }, 15_000);
     heartbeat.unref?.();
 
     let workspace: WorkspacePort | undefined;
     try {
-      leases.assertCurrent(lease);
+      await leases.assertCurrent(lease);
       await transition('validating', {
         by: 'workflow-worker',
         leaseId: lease.leaseId,
@@ -248,14 +291,26 @@ export function createWorkflowWorker(deps: WorkerDeps) {
       const taskDeadlineExceeded = () =>
         taskDeadlineMs !== undefined && now().getTime() > taskDeadlineMs;
 
-      /** Runs one agent assignment for a plan step. */
+      /** Runs one agent assignment for a plan step. When `memoKey` is set
+       *  and an AgentRunMemo store is configured, a previously completed
+       *  outcome is replayed instead of re-calling the model. */
       const runStep = async (
         step: PlanStep,
-        ctx: { signal: AbortSignal },
+        ctx: { signal: AbortSignal; memoKey?: string },
       ): Promise<void> => {
-        leases.assertCurrent(lease);
+        await leases.assertCurrent(lease);
         if (taskDeadlineExceeded()) {
           throw new Error('task deadline exceeded');
+        }
+        if (ctx.memoKey && deps.agentRunMemo) {
+          const memoized = await deps.agentRunMemo.findCompleted(ctx.memoKey);
+          if (memoized !== undefined) {
+            result.agentOutcomes.push({
+              stepId: step.stepId,
+              outcome: memoized as AgentOutcome<unknown>,
+            });
+            return;
+          }
         }
         const stepDeadline = new Date(now().getTime() + 120_000);
         const deadline = new Date(
@@ -296,6 +351,12 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           modelRef,
         };
         const outcome = await runtime.run(assignment, ctx.signal);
+        if (ctx.memoKey && deps.agentRunMemo) {
+          await deps.agentRunMemo.recordCompleted(ctx.memoKey, outcome, {
+            role: step.role,
+            modelRef,
+          });
+        }
         result.agentOutcomes.push({ stepId: step.stepId, outcome });
         if (outcome.status === 'cancelled') throw new Error('cancelled');
         if (outcome.status === 'failed' || outcome.status === 'blocked') {
@@ -305,29 +366,72 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         }
       };
 
-      /** Groups plan steps into dependency-depth levels for the engine. */
-      const levelsOf = (plan: PlanGraph): PlanStep[][] => {
-        const byId = new Map(plan.steps.map(s => [s.stepId, s]));
-        const depth = new Map<string, number>();
-        const depthOf = (id: string): number => {
-          const cached = depth.get(id);
-          if (cached !== undefined) return cached;
-          const step = byId.get(id)!;
-          const d = step.dependsOn.length
-            ? 1 + Math.max(...step.dependsOn.map(depthOf))
-            : 0;
-          depth.set(id, d);
-          return d;
-        };
-        for (const s of plan.steps) depthOf(s.stepId);
-        const maxDepth = Math.max(...depth.values());
-        const levels: PlanStep[][] = Array.from(
-          { length: maxDepth + 1 },
-          () => [],
+      /** Runs one plan level's steps (unsafe serially, safe concurrently). */
+      const runLevel = async (
+        levelSteps: PlanStep[],
+        ctx: { signal: AbortSignal; memoPrefix?: string },
+      ): Promise<void> => {
+        // Read-only (parallelSafe) steps may run concurrently; anything
+        // else runs serially to avoid shared-workspace conflicts.
+        const unsafe = levelSteps.filter(s => s.parallelSafe !== true);
+        const safe = levelSteps.filter(s => s.parallelSafe === true);
+        const keyFor = (s: PlanStep) =>
+          ctx.memoPrefix ? `${ctx.memoPrefix}:${s.stepId}` : undefined;
+        for (const s of unsafe) {
+          await runStep(s, { signal: ctx.signal, memoKey: keyFor(s) });
+        }
+        await Promise.all(
+          safe.map(s => runStep(s, { signal: ctx.signal, memoKey: keyFor(s) })),
         );
-        // topo order within each level
-        for (const s of topoSort(plan)) levels[depth.get(s.stepId)!].push(s);
-        return levels;
+      };
+
+      /** Durable path: pinned manifest on the Postgres engine — the run
+       *  survives worker crashes and re-executes memoized steps only. */
+      const executePlanDurable = async (
+        plan: PlanGraph,
+      ): Promise<{
+        verdict: 'completed' | 'failed' | 'cancelled';
+        error?: string;
+      }> => {
+        const durable = deps.durableEngine!;
+        const executor = deps.planLevelExecutor;
+        if (!executor) {
+          throw new Error(
+            'durableEngine requires planLevelExecutor (createPlanLevelExecutorHandler)',
+          );
+        }
+        const manifest = buildTaskExecutionManifest(plan);
+        const wfRun = await durable.start(manifest, plan, { taskId });
+        executor.setExecutor(
+          wfRun.runId,
+          async (levelIndex, levelSteps, wctx) => {
+            await runLevel(levelSteps, {
+              signal: wctx.signal,
+              memoPrefix: `${wfRun.runId}:level_${levelIndex}`,
+            });
+          },
+        );
+        const onAbort = () => {
+          void durable.requestCancel(wfRun.runId).catch(() => undefined);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        try {
+          const final = await durable.drive(wfRun.runId);
+          if (signal.aborted || final.status === 'cancelled') {
+            return { verdict: 'cancelled' };
+          }
+          return final.status === 'completed'
+            ? { verdict: 'completed' }
+            : {
+                verdict: 'failed',
+                error:
+                  final.error?.message ??
+                  `plan execution ended ${final.status}`,
+              };
+        } finally {
+          signal.removeEventListener('abort', onAbort);
+          executor.clearExecutor(wfRun.runId);
+        }
       };
 
       /** Executes a plan through the workflow engine; resolves to a verdict. */
@@ -337,18 +441,14 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         verdict: 'completed' | 'failed' | 'cancelled';
         error?: string;
       }> => {
-        const levels = levelsOf(plan);
+        if (deps.durableEngine) return executePlanDurable(plan);
+        const levels = groupPlanLevels(plan);
         const def: WorkflowDefinitionImpl<PlanGraph, PlanGraph> = {
           workflowId: 'task_execution_v1',
           steps: levels.map((levelSteps, i) => ({
             stepId: `level_${i}`,
             run: async (planGraph, ctx) => {
-              // Read-only (parallelSafe) steps may run concurrently; anything
-              // else runs serially to avoid shared-workspace conflicts.
-              const unsafe = levelSteps.filter(s => s.parallelSafe !== true);
-              const safe = levelSteps.filter(s => s.parallelSafe === true);
-              for (const s of unsafe) await runStep(s, ctx);
-              await Promise.all(safe.map(s => runStep(s, ctx)));
+              await runLevel(levelSteps, { signal: ctx.signal });
               return planGraph;
             },
           })),
@@ -406,7 +506,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           patchSha256: identity.patchSha256,
         });
         // Fencing: results are only applied by the current lease holder.
-        leases.assertCurrent(lease);
+        await leases.assertCurrent(lease);
         const manifest = await deps.verification.verify({
           task,
           workspace,
@@ -419,10 +519,30 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         });
         result.manifestId = manifest.manifestId;
         result.verificationStatus = manifest.verification.status;
+        // Persist the immutable evidence pair: the candidate patch under the
+        // artifact id bound into the signed manifest, and the manifest itself.
+        // Publication later resolves both from the task's artifact store.
+        await deps.controlPlane.recordArtifact(task.taskId, {
+          artifactId,
+          kind: 'candidate-patch',
+          content: identity.patch,
+          sha256: identity.patchSha256,
+          metadata: {
+            treeSha: identity.treeSha,
+            changedPaths: identity.changedPaths,
+          },
+        });
+        await deps.controlPlane.recordArtifact(task.taskId, {
+          kind: 'verification-manifest',
+          content: JSON.stringify(manifest),
+          metadata: {
+            manifestId: manifest.manifestId,
+            verificationStatus: manifest.verification.status,
+          },
+        });
         const integrityFailed = manifest.checks.some(
           c =>
-            (c.id === 'candidate-integrity' ||
-              c.id === 'allowed-paths') &&
+            (c.id === 'candidate-integrity' || c.id === 'allowed-paths') &&
             c.status === 'failed',
         );
         const verdict =
@@ -443,7 +563,8 @@ export function createWorkflowWorker(deps: WorkerDeps) {
       // that yield an identical candidate tree count as no-progress.
       const maxRepairs = deps.maxRepairCycles ?? 2;
       const maxNoProgress = deps.maxNoProgressRepairs ?? 1;
-      let plan = planner.plan(task);
+      let plan =
+        (await deps.controlPlane.getPlan(taskId)) ?? planner.plan(task);
       result.planId = plan.planId;
       let repairCycle = 0;
       let previousTreeSha: string | undefined;
@@ -487,20 +608,17 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           result.status = 'verified';
           return result;
         }
-        await transition(
-          verdict === 'integrity_failure' ? 'failed' : verdict,
-          {
-            manifestId,
-            reason:
-              verdict === 'integrity_failure'
-                ? 'integrity_failure: trust violation detected by verifier'
-                : undefined,
-            repairCycle,
-            candidateTreeSha,
-            previousCandidateTreeSha: priorTreeSha,
-            noProgressStreak,
-          },
-        );
+        await transition(verdict === 'integrity_failure' ? 'failed' : verdict, {
+          manifestId,
+          reason:
+            verdict === 'integrity_failure'
+              ? 'integrity_failure: trust violation detected by verifier'
+              : undefined,
+          repairCycle,
+          candidateTreeSha,
+          previousCandidateTreeSha: priorTreeSha,
+          noProgressStreak,
+        });
         result.status = verdict;
         if (
           verdict === 'failed' ||
@@ -508,7 +626,11 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           repairCycle >= maxRepairs ||
           noProgressStreak > maxNoProgress
         ) {
-          if (verdict !== 'failed' && verdict !== 'integrity_failure' && noProgressStreak > maxNoProgress) {
+          if (
+            verdict !== 'failed' &&
+            verdict !== 'integrity_failure' &&
+            noProgressStreak > maxNoProgress
+          ) {
             await transition('failed', {
               reason: `no progress: ${noProgressStreak} consecutive repairs produced identical candidate ${candidateTreeSha}`,
               repairCycle,
@@ -540,7 +662,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
     } finally {
       clearInterval(heartbeat);
       try {
-        leases.release(lease);
+        await leases.release(lease);
       } catch {
         // ignore
       }

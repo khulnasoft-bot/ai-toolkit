@@ -35,11 +35,12 @@
   },
   "dependencies": {
     "@ai-toolkit/platform-contracts": "workspace:*",
+    "@ai-toolkit/platform-object-store": "workspace:^",
     "@ai-toolkit/platform-repo-index": "workspace:*"
   },
   "devDependencies": {
-    "@types/node": "20.17.24",
     "@khulnasoft/ai-tsconfig": "workspace:*",
+    "@types/node": "20.17.24",
     "del-cli": "^5.1.0",
     "tsup": "^8",
     "typescript": "5.8.3"
