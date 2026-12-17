@@ -97,7 +97,7 @@ continuous intelligence until their prerequisites are in place.
   (credentials `aitk`/`aitk`, db `aitk`, port 5432).
 - Apply migrations in order: `psql "$DATABASE_URL" -f infra/database/migrations/0001_init.sql`
   then `0002_task_store.sql`, `0003_worker_leases.sql`, `0004_publication_reservations.sql`,
-  `0005_workflow_engine.sql`
+  `0005_workflow_engine.sql`, `0006_approval_requests.sql`
   (or `docker exec -i aitk-postgres psql -U aitk -d aitk < <file>`).
 - `apps/api` uses the durable `createPostgresTaskStore` when `DATABASE_URL` is set,
   otherwise the in-memory dev store.
@@ -115,6 +115,24 @@ continuous intelligence until their prerequisites are in place.
   test runs only with `AITK_S3_ENDPOINT` (+ `AITK_S3_BUCKET`, `AITK_S3_ACCESS_KEY`,
   `AITK_S3_SECRET_KEY`) set. `repository-indexer` persists index blobs when
   constructed with `{ objectStore }`.
+- Transactional outbox: `services/control-plane` writes every domain event to
+  `outbox_events` in the same transaction as task state; `createOutboxRelay`
+  delivers unpublished rows at-least-once to an `EventTransport`
+  (webhook/logging/broadcast in `event-transports.ts`). `apps/api` starts the
+  relay via `startOutboxFromEnv` when `DATABASE_URL` is set plus
+  `AITK_EVENTS_WEBHOOK_URL` (optional `AITK_EVENTS_WEBHOOK_HEADERS` JSON) and/or
+  `AITK_EVENTS_LOG=1`; `AITK_OUTBOX_INTERVAL_MS` tunes the poll interval.
+- Approval requests (durable human intervention): `TaskStore` persists
+  `ApprovalRequest` rows (migration 0006). The control plane exposes
+  `requestApproval`/`listApprovalRequests`/`getApprovalRequest`/
+  `decideApprovalRequest`; a publish attempt missing a required approval
+  auto-creates a pending request. Decisions re-validate the bound candidate
+  against the current verified manifest and grant a fully bound
+  `PublicationApproval`; pending requests lazily expire. API:
+  `POST/GET /v1/tasks/:id/approval-requests`,
+  `GET /v1/approval-requests?status=&taskId=`,
+  `POST /v1/approval-requests/:id/decision`. CLI: `aitk approvals list|decide`,
+  `aitk task request-approval`.
 - `services/control-plane` Postgres integration tests run only when `DATABASE_URL`
   is set: `DATABASE_URL=postgres://aitk:aitk@localhost:5432/aitk pnpm --filter @ai-toolkit/control-plane test`.
 - `services/workflow-engine` (`@ai-toolkit/durable-workflow-engine`) is the
@@ -125,11 +143,46 @@ continuous intelligence until their prerequisites are in place.
   `workflow_step_attempts`, fencing-guarded commits, and cooperative
   cancellation. Its crash-injection suite is DATABASE_URL-gated the same way:
   `DATABASE_URL=postgres://aitk:aitk@localhost:5432/aitk pnpm --filter @ai-toolkit/durable-workflow-engine test`.
+- Evaluation baseline: `agent-evals` ships a versioned JSON dataset
+  (`datasets/v1/core.json`), `loadEvalDataset`/`datasetToEvalCases`,
+  `runEvalBaseline` (dataset-tagged report) and `compareEvalReports`
+  (baseline-vs-candidate deltas). Run it wherever a real `AgentRuntime` +
+  `ModelPort` is composed; persist the `EvalBaselineResult` JSON as evidence.
+- Model-driven planning: `createModelPlanner`/`createModelPlanReviewer`
+  (`@ai-toolkit/platform-agent-planner`) wrap a `ModelPort`
+  (`@ai-toolkit/platform-model-adapters`) — inject via
+  `ControlPlaneOptions.planner` / `WorkerDeps.planner` (`TaskPlanner` may be
+  async). Model output is normalized + `validatePlan`-checked, capabilities are
+  intersected with an allowlist, and an optional reviewer pass can reject;
+  configure `fallback: createHeuristicPlanner()` for resilience. Composition
+  with a real provider still needs env-driven ModelPort wiring.
 - Durable worker execution: inject `createDurableWorkerStack({connectionString})`
   (`@ai-toolkit/workflow-worker`) into `createWorkflowWorker` as
   `durableEngine`/`planLevelExecutor`/`agentRunMemo` to run plans as pinned
   manifests on the Postgres engine; without it the worker uses the in-memory
   `WorkflowEngine`. Worker tests: `DATABASE_URL=... pnpm --filter @ai-toolkit/workflow-worker test`.
+- `apps/worker` (`@ai-toolkit/worker`) is the deployed worker entrypoint:
+  `pnpm --filter @ai-toolkit/worker start`. It polls `submitted` tasks
+  (`createTaskPoller`, concurrency via `AITK_WORKER_CONCURRENCY`, interval
+  `AITK_WORKER_POLL_MS`) and drives `createWorkflowWorker.runTask`. With
+  `DATABASE_URL` it uses the Postgres task store, `createDurableWorkerStack`
+  and `createPostgresLeaseManager`; without it, in-memory dev mode. Models
+  come from `AITK_MODEL_PROVIDER` (`openai`|`anthropic`|`fake`) +
+  `AITK_MODEL_ID` + `AITK_<PROVIDER>_API_KEY` (or `OPENAI_API_KEY`/
+  `ANTHROPIC_API_KEY`); `AITK_MODEL_PLANNER=1` enables the model-driven
+  planner with heuristic fallback. Repos: `AITK_REPOSITORY_PATHS` (JSON
+  repoId→path) or `AITK_REPOSITORY_ROOT`. Verification signing key:
+  `AITK_VERIFICATION_PRIVATE_KEY_PATH`/`_PRIVATE_KEY` (must match the api
+  publisher's `AITK_VERIFICATION_PUBLIC_KEY*`); checks via
+  `AITK_VERIFICATION_CHECKS` JSON. The poller claims `submitted` plus resumable
+  intermediate states (`validating`…`needs_changes`); `runTask` resumes from
+  the task's current phase and reuses surviving workspaces
+  (`WorkspaceSpec.reuseExisting`).
+- Known platform gaps are tracked in `architecture/OPEN-ISSUES.md` (crash-resume
+  of intermediate task states, live eval baseline, MinIO verification, C10
+  process-crash test, general outbox). GitHub issues are disabled on the
+  remotes; file them there when enabled (`platform-gap`/`needs-credentials`
+  labels exist on `neopilot-ai/ai`).
 - Cross-package imports (`@ai-toolkit/*` services/packages) resolve to `dist` —
   run `pnpm --filter <pkg> build` after changing a dependency's source before
   testing dependents.

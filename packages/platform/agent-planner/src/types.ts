@@ -1,4 +1,4 @@
-import type { AgentAssignment } from '@ai-toolkit/platform-contracts';
+import type { AgentAssignment, TaskSpec } from '@ai-toolkit/platform-contracts';
 
 export const PLAN_SCHEMA_VERSION = '1.0' as const;
 
@@ -58,4 +58,24 @@ export class PlanValidationError extends Error {
     super(message);
     this.name = 'PlanValidationError';
   }
+}
+
+/**
+ * Planner port: produces a plan for a task. May be synchronous (heuristic)
+ * or asynchronous (model-driven). The result is always validated before
+ * persistence by callers.
+ */
+export interface TaskPlanner {
+  plan(task: TaskSpec): PlanGraph | Promise<PlanGraph>;
+}
+
+/** Verdict from a plan reviewer pass (model-driven or heuristic). */
+export interface PlanReviewVerdict {
+  approved: boolean;
+  findings: string[];
+}
+
+/** Reviews a generated plan before it is persisted/executed. */
+export interface PlanReviewer {
+  review(plan: PlanGraph, task: TaskSpec): Promise<PlanReviewVerdict>;
 }

@@ -2,4 +2,6 @@ export * from './task-store';
 export * from './in-memory-task-store';
 export * from './pg-task-store';
 export * from './outbox-relay';
+export * from './event-transports';
+export * from './pg-outbox';
 export * from './control-plane';

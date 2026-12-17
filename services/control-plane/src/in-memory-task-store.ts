@@ -1,4 +1,8 @@
-import type { TaskArtifact, TaskSpec } from '@ai-toolkit/platform-contracts';
+import type {
+  ApprovalRequest,
+  TaskArtifact,
+  TaskSpec,
+} from '@ai-toolkit/platform-contracts';
 import type { EventEnvelope } from '@ai-toolkit/platform-contracts';
 import type { PlanGraph } from '@ai-toolkit/platform-agent-planner';
 import type { StoredApproval, StoredTask, TaskStore } from './task-store';
@@ -9,6 +13,7 @@ export function createInMemoryTaskStore(): TaskStore {
   const plans = new Map<string, PlanGraph>();
   const artifacts = new Map<string, TaskArtifact[]>();
   const approvals = new Map<string, StoredApproval[]>();
+  const approvalRequests = new Map<string, ApprovalRequest>();
 
   return {
     async get(taskId) {
@@ -23,6 +28,11 @@ export function createInMemoryTaskStore(): TaskStore {
     async listByProject(projectId) {
       return [...tasks.values()]
         .filter(t => t.task.projectId === projectId)
+        .map(t => ({ task: t.task, events: [...t.events] }));
+    },
+    async listByStatus(status) {
+      return [...tasks.values()]
+        .filter(t => t.task.status === status)
         .map(t => ({ task: t.task, events: [...t.events] }));
     },
     async insert(record) {
@@ -67,6 +77,22 @@ export function createInMemoryTaskStore(): TaskStore {
     },
     async listApprovals(taskId) {
       return [...(approvals.get(taskId) ?? [])];
+    },
+    async saveApprovalRequest(request) {
+      approvalRequests.set(request.requestId, { ...request });
+    },
+    async getApprovalRequest(requestId) {
+      const request = approvalRequests.get(requestId);
+      return request ? { ...request } : undefined;
+    },
+    async listApprovalRequests(filter = {}) {
+      return [...approvalRequests.values()]
+        .filter(
+          r =>
+            (!filter.taskId || r.taskId === filter.taskId) &&
+            (!filter.status || r.status === filter.status),
+        )
+        .map(r => ({ ...r }));
     },
     async save(next: TaskSpec, expectedVersion: number) {
       const record = tasks.get(next.taskId);

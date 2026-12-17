@@ -13,6 +13,7 @@ export const DOMAIN_EVENT_TYPES = [
   'approval.requested',
   'approval.granted',
   'approval.rejected',
+  'approval.expired',
   'worker.leased',
   'worker.heartbeat',
   'artifact.created',

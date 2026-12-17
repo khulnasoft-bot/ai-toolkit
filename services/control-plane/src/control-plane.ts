@@ -3,6 +3,9 @@ import {
   createId,
   EVENT_SCHEMA_VERSION,
   ID_PREFIXES,
+  type ApprovalRequest,
+  type ApprovalRequestDecision,
+  type ApprovalRequestStatus,
   type ArtifactKind,
   type DomainEventType,
   type EventEnvelope,
@@ -22,6 +25,7 @@ import {
 import {
   createHeuristicPlanner,
   type PlanGraph,
+  type TaskPlanner,
 } from '@ai-toolkit/platform-agent-planner';
 import type { StoredApproval, StoredTask, TaskStore } from './task-store';
 
@@ -81,9 +85,14 @@ export type ApprovalGrantInput = Omit<
   grantedAt?: string;
 };
 
+export interface ApprovalRequestFilter {
+  taskId?: string;
+  status?: ApprovalRequestStatus;
+}
+
 export interface ControlPlaneOptions {
   store: TaskStore;
-  planner?: ReturnType<typeof createHeuristicPlanner>;
+  planner?: TaskPlanner;
   /**
    * Publisher port + repository path resolver. Both are required for
    * `publish()`; without them the endpoint reports unavailable (fail closed).
@@ -93,6 +102,11 @@ export interface ControlPlaneOptions {
   /** Producer identity stamped on emitted domain events. */
   producer?: { service: string; identity: string };
   now?: () => Date;
+  /**
+   * Default validity window applied to approvals granted through
+   * `decideApprovalRequest` when the decision does not supply `expiresAt`.
+   */
+  approvalValidityMs?: number;
 }
 
 export interface ControlPlane {
@@ -127,6 +141,33 @@ export interface ControlPlane {
     taskId: string,
     options?: { approvalId?: string },
   ): Promise<PublishPortResult>;
+  /**
+   * Creates (or returns the existing pending) durable approval request bound
+   * to the task's latest verified manifest. Idempotent per candidate —
+   * repeated calls for the same manifest return the same request.
+   */
+  requestApproval(
+    taskId: string,
+    input?: { requestedBy?: string; expiresAt?: string },
+  ): Promise<ApprovalRequest>;
+  listApprovalRequests(
+    filter?: ApprovalRequestFilter,
+  ): Promise<ApprovalRequest[]>;
+  /**
+   * Fetches a request, lazily transitioning `pending` requests past
+   * `expiresAt` to `expired` (emitting `approval.expired`). Returns
+   * `undefined` for unknown ids.
+   */
+  getApprovalRequest(requestId: string): Promise<ApprovalRequest | undefined>;
+  /**
+   * Approves or rejects a pending request. Approval re-validates the request's
+   * bound candidate against the *current* verified manifest (stale requests
+   * fail closed), then grants a fully bound single-use `PublicationApproval`.
+   */
+  decideApprovalRequest(
+    requestId: string,
+    decision: ApprovalRequestDecision,
+  ): Promise<ApprovalRequest>;
   /**
    * Generic status transition used by workers/orchestrators. Emits the
    * canonical domain event when one exists for the target status.
@@ -263,6 +304,102 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
     return undefined;
   }
 
+  const approvalValidityMs = options.approvalValidityMs ?? 24 * 60 * 60 * 1000;
+
+  function requestExpired(request: ApprovalRequest): boolean {
+    return (
+      request.status === 'pending' &&
+      !!request.expiresAt &&
+      new Date(request.expiresAt).getTime() <= clock().getTime()
+    );
+  }
+
+  /** Lazily expires a pending request past its deadline; emits the event. */
+  async function expireRequestIfNeeded(
+    request: ApprovalRequest,
+    stored: StoredTask | undefined,
+  ): Promise<ApprovalRequest> {
+    if (!requestExpired(request)) return request;
+    const expired: ApprovalRequest = {
+      ...request,
+      status: 'expired',
+      decidedAt: clock().toISOString(),
+      decisionReason: 'request expired before a decision',
+    };
+    await store.saveApprovalRequest(expired);
+    if (stored) {
+      await emitEvent(stored, 'approval.expired', {
+        requestId: request.requestId,
+        taskId: request.taskId,
+      });
+    }
+    return expired;
+  }
+
+  /**
+   * Returns the pending request already bound to this manifest, or creates
+   * and persists a new one. Idempotent per (task, action, manifest, candidate).
+   */
+  async function ensurePendingApprovalRequest(
+    stored: StoredTask,
+    manifest: VerificationManifest,
+    input: { requestedBy?: string; expiresAt?: string } = {},
+  ): Promise<ApprovalRequest> {
+    const pending = await store.listApprovalRequests({
+      taskId: stored.task.taskId,
+      status: 'pending',
+    });
+    for (const candidate of pending) {
+      const fresh = await expireRequestIfNeeded(candidate, stored);
+      if (
+        fresh.status === 'pending' &&
+        fresh.action === 'publication' &&
+        fresh.manifestId === manifest.manifestId &&
+        fresh.candidateTreeSha === manifest.repository.candidateTreeSha
+      ) {
+        return fresh;
+      }
+    }
+
+    const request: ApprovalRequest = {
+      requestId: createId(ID_PREFIXES.approvalRequest),
+      taskId: stored.task.taskId,
+      action: 'publication',
+      status: 'pending',
+      repositoryId: manifest.repository.repositoryId,
+      baseSha: manifest.repository.baseSha,
+      candidateTreeSha: manifest.repository.candidateTreeSha,
+      targetBranch: manifest.publication.targetBranch,
+      manifestId: manifest.manifestId,
+      requestedBy: input.requestedBy,
+      requestedAt: clock().toISOString(),
+      expiresAt: input.expiresAt,
+    };
+    await store.saveApprovalRequest(request);
+    await emitEvent(stored, 'approval.requested', {
+      requestId: request.requestId,
+      manifestId: manifest.manifestId,
+      candidateTreeSha: request.candidateTreeSha,
+      requestedBy: request.requestedBy,
+    });
+    return request;
+  }
+
+  /** Saves a granted approval and emits `approval.granted` on the task. */
+  async function saveApprovalGrant(
+    stored: StoredTask,
+    approval: StoredApproval,
+    requestId?: string,
+  ): Promise<void> {
+    await store.saveApproval(approval);
+    await emitEvent(stored, 'approval.granted', {
+      approvalId: approval.approvalId,
+      ...(requestId ? { requestId } : {}),
+      candidateTreeSha: approval.candidateTreeSha,
+      grantedBy: approval.grantedBy,
+    });
+  }
+
   const controlPlane: ControlPlane = {
     async submitTask(request) {
       const task = createTask(request);
@@ -287,7 +424,7 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
         throw new PlanCreationConflictError(taskId, stored.task.status);
       }
 
-      return store.savePlan(planner.plan(stored.task));
+      return store.savePlan(await planner.plan(stored.task));
     },
 
     async getPlan(taskId) {
@@ -329,6 +466,31 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
         artifactId: artifact.artifactId,
         kind: artifact.kind,
       });
+
+      // Durable lifecycle signals for the verification aggregate (outbox-backed).
+      // The full manifest is stored as the artifact; the event carries ids only.
+      if (artifact.kind === 'verification-manifest' && artifact.content) {
+        try {
+          const manifest = JSON.parse(artifact.content) as VerificationManifest;
+          if (manifest?.manifestId && manifest?.verification?.status) {
+            await emitEvent(stored, 'verification.completed', {
+              manifestId: manifest.manifestId,
+              verificationStatus: manifest.verification.status,
+              candidateTreeSha: manifest.repository?.candidateTreeSha,
+              candidateArtifactId: manifest.candidate?.artifactId,
+            });
+            if (manifest.verification.status === 'verified') {
+              await emitEvent(stored, 'candidate.verified', {
+                manifestId: manifest.manifestId,
+                candidateTreeSha: manifest.repository?.candidateTreeSha,
+                candidateArtifactId: manifest.candidate?.artifactId,
+              });
+            }
+          }
+        } catch {
+          // Malformed manifest content must not break artifact recording.
+        }
+      }
       return artifact;
     },
 
@@ -378,13 +540,144 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
         grantedAt: approval.grantedAt || clock().toISOString(),
         taskId,
       };
-      await store.saveApproval(record);
-      await emitEvent(stored, 'approval.granted', {
-        approvalId: record.approvalId,
-        candidateTreeSha: record.candidateTreeSha,
-        grantedBy: record.grantedBy,
-      });
+      await saveApprovalGrant(stored, record);
       return record;
+    },
+
+    async requestApproval(taskId, input = {}) {
+      const stored = await store.get(taskId);
+      if (!stored) throw new TaskNotFoundError(taskId);
+      if (
+        stored.task.status !== 'verified' &&
+        stored.task.status !== 'awaiting_publication_authorization'
+      ) {
+        throw new ApprovalStateError(taskId, stored.task.status);
+      }
+      const candidate = await latestVerifiedManifest(taskId);
+      if (!candidate) {
+        throw new VerifiedCandidateNotFoundError(taskId);
+      }
+      return ensurePendingApprovalRequest(stored, candidate.manifest, input);
+    },
+
+    async listApprovalRequests(filter = {}) {
+      const requests = await store.listApprovalRequests(filter);
+      // Lazily expire pending requests past their deadline.
+      const out: ApprovalRequest[] = [];
+      for (const request of requests) {
+        if (request.status !== 'pending') {
+          out.push(request);
+          continue;
+        }
+        const stored = requestExpired(request)
+          ? await store.get(request.taskId)
+          : undefined;
+        out.push(await expireRequestIfNeeded(request, stored));
+      }
+      return out;
+    },
+
+    async getApprovalRequest(requestId) {
+      const request = await store.getApprovalRequest(requestId);
+      if (!request) return undefined;
+      const stored = requestExpired(request)
+        ? await store.get(request.taskId)
+        : undefined;
+      return expireRequestIfNeeded(request, stored);
+    },
+
+    async decideApprovalRequest(requestId, decision) {
+      const found = await store.getApprovalRequest(requestId);
+      if (!found) throw new ApprovalRequestNotFoundError(requestId);
+      const stored = await store.get(found.taskId);
+      if (!stored) throw new TaskNotFoundError(found.taskId);
+
+      const request = await expireRequestIfNeeded(found, stored);
+      if (request.status !== 'pending') {
+        throw new ApprovalRequestStateError(
+          requestId,
+          request.status,
+          'only pending requests can be decided',
+        );
+      }
+      if (!decision.decidedBy?.trim()) {
+        throw new ValidationError(
+          'decision.decidedBy is required',
+          'decidedBy',
+        );
+      }
+
+      const decidedAt = clock().toISOString();
+      if (decision.decision === 'rejected') {
+        const rejected: ApprovalRequest = {
+          ...request,
+          status: 'rejected',
+          decidedBy: decision.decidedBy,
+          decidedAt,
+          decisionReason: decision.reason,
+        };
+        await store.saveApprovalRequest(rejected);
+        await emitEvent(stored, 'approval.rejected', {
+          requestId,
+          taskId: request.taskId,
+          decidedBy: decision.decidedBy,
+          reason: decision.reason,
+        });
+        return rejected;
+      }
+
+      // approved — the request's bound candidate must still be the verified
+      // candidate, and the task must still be in a grantable state.
+      if (
+        stored.task.status !== 'verified' &&
+        stored.task.status !== 'awaiting_publication_authorization'
+      ) {
+        throw new ApprovalStateError(
+          request.taskId,
+          stored.task.status,
+          'task is no longer awaiting publication authorization',
+        );
+      }
+      const candidate = await latestVerifiedManifest(request.taskId);
+      if (
+        !candidate ||
+        candidate.manifest.manifestId !== request.manifestId ||
+        candidate.manifest.repository.candidateTreeSha !==
+          request.candidateTreeSha
+      ) {
+        throw new ApprovalRequestStateError(
+          requestId,
+          request.status,
+          'verified candidate changed since the request was created',
+        );
+      }
+      const { manifest } = candidate;
+      const approval: StoredApproval = {
+        approvalId: createId(ID_PREFIXES.approval),
+        taskId: request.taskId,
+        grantedBy: decision.decidedBy,
+        grantedAt: decidedAt,
+        expiresAt:
+          decision.expiresAt ??
+          new Date(clock().getTime() + approvalValidityMs).toISOString(),
+        candidateTreeSha: manifest.repository.candidateTreeSha,
+        repositoryId: manifest.repository.repositoryId,
+        baseSha: manifest.repository.baseSha,
+        targetBranch: manifest.publication.targetBranch,
+        nonce: createId('nonce'),
+        scope: decision.scope,
+      };
+      await saveApprovalGrant(stored, approval, requestId);
+      const approved: ApprovalRequest = {
+        ...request,
+        status: 'approved',
+        decidedBy: decision.decidedBy,
+        decidedAt,
+        decisionReason: decision.reason,
+        approvalId: approval.approvalId,
+      };
+      await store.saveApprovalRequest(approved);
+      return approved;
     },
 
     async publish(taskId, publishOptions = {}) {
@@ -421,6 +714,9 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
       const requiresApproval =
         stored.task.approvalPolicy?.publicationRequiresApproval ?? true;
       if (requiresApproval && !approval) {
+        // Durable human intervention: leave a pending request bound to the
+        // verified candidate so publication can be authorized later.
+        await ensurePendingApprovalRequest(stored, manifest);
         throw new ApprovalRequiredError(taskId);
       }
       if (
@@ -552,6 +848,29 @@ export class ApprovalRequiredError extends Error {
   constructor(taskId: string) {
     super(`Task ${taskId} requires a publication approval`);
     this.name = 'ApprovalRequiredError';
+  }
+}
+
+/** Approval request id does not exist. */
+export class ApprovalRequestNotFoundError extends Error {
+  constructor(requestId: string) {
+    super(`Approval request not found: ${requestId}`);
+    this.name = 'ApprovalRequestNotFoundError';
+  }
+}
+
+/** Approval request exists but cannot be decided in its current state. */
+export class ApprovalRequestStateError extends Error {
+  constructor(
+    requestId: string,
+    status: ApprovalRequestStatus | string,
+    detail?: string,
+  ) {
+    super(
+      `Cannot decide approval request ${requestId} in status "${status}"` +
+        (detail ? `: ${detail}` : ''),
+    );
+    this.name = 'ApprovalRequestStateError';
   }
 }
 

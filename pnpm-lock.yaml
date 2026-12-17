@@ -119,6 +119,64 @@ importers:
         specifier: 5.8.3
         version: 5.8.3
 
+  apps/worker:
+    dependencies:
+      '@ai-toolkit/anthropic':
+        specifier: workspace:*
+        version: link:../../packages/providers/anthropic
+      '@ai-toolkit/control-plane':
+        specifier: workspace:*
+        version: link:../../services/control-plane
+      '@ai-toolkit/openai':
+        specifier: workspace:*
+        version: link:../../packages/providers/openai
+      '@ai-toolkit/platform-agent-planner':
+        specifier: workspace:*
+        version: link:../../packages/platform/agent-planner
+      '@ai-toolkit/platform-contracts':
+        specifier: workspace:*
+        version: link:../../packages/platform/contracts
+      '@ai-toolkit/platform-model-adapters':
+        specifier: workspace:*
+        version: link:../../packages/platform/model-adapters
+      '@ai-toolkit/platform-model-router':
+        specifier: workspace:*
+        version: link:../../packages/platform/model-router
+      '@ai-toolkit/platform-workflow':
+        specifier: workspace:*
+        version: link:../../packages/platform/workflow
+      '@ai-toolkit/provider':
+        specifier: workspace:*
+        version: link:../../packages/foundation/provider
+      '@ai-toolkit/verification-service':
+        specifier: workspace:*
+        version: link:../../services/verification-service
+      '@ai-toolkit/workflow-worker':
+        specifier: workspace:*
+        version: link:../../services/workflow-worker
+    devDependencies:
+      '@khulnasoft/ai-tsconfig':
+        specifier: workspace:*
+        version: link:../../tools/tsconfig
+      '@types/node':
+        specifier: 20.17.24
+        version: 20.17.24
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
+      del-cli:
+        specifier: ^5.1.0
+        version: 5.1.0
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+      tsup:
+        specifier: ^8
+        version: 8.5.1(jiti@2.7.0)(postcss@8.5.26)(tsx@4.23.13)(typescript@5.8.3)(yaml@2.9.0)
+      typescript:
+        specifier: 5.8.3
+        version: 5.8.3
+
   packages/agents/core:
     dependencies:
       '@ai-toolkit/ai':
@@ -2109,6 +2167,9 @@ importers:
       '@ai-toolkit/platform-contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@ai-toolkit/platform-model-adapters':
+        specifier: workspace:*
+        version: link:../model-adapters
     devDependencies:
       '@khulnasoft/ai-tsconfig':
         specifier: workspace:*

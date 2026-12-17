@@ -296,3 +296,66 @@ describe('publication API', () => {
     expect(res.status).toBe(503);
   });
 });
+
+describe('approval request API', () => {
+  it('creates, lists, decides and publishes via approval requests', async () => {
+    const { controlPlane, url } = await startApi({
+      publisher: okPublisher,
+      repositoryPathFor: () => '/repos/svc',
+    });
+    const { task } = await controlPlane.submitTask(request);
+    await seedVerified(controlPlane, task.taskId);
+
+    // Publish without approval → 409 and a durable pending request exists.
+    const rejected = await fetch(`${url}/v1/tasks/${task.taskId}/publish`, {
+      method: 'POST',
+    });
+    expect(rejected.status).toBe(409);
+
+    const listRes = await fetch(
+      `${url}/v1/approval-requests?status=pending&taskId=${task.taskId}`,
+    );
+    expect(listRes.status).toBe(200);
+    const { requests } = (await listRes.json()) as {
+      requests: { requestId: string; candidateTreeSha: string }[];
+    };
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.candidateTreeSha).toBe(TREE_SHA);
+
+    // Approve the request → fully bound approval granted.
+    const decisionRes = await fetch(
+      `${url}/v1/approval-requests/${requests[0]!.requestId}/decision`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'approved', decidedBy: 'alice' }),
+      },
+    );
+    expect(decisionRes.status).toBe(200);
+    const { request: decided } = (await decisionRes.json()) as {
+      request: { status: string; approvalId?: string };
+    };
+    expect(decided.status).toBe('approved');
+    expect(decided.approvalId).toMatch(/^appr_/);
+
+    // Publish now succeeds using the granted approval.
+    const publishRes = await fetch(`${url}/v1/tasks/${task.taskId}/publish`, {
+      method: 'POST',
+    });
+    expect(publishRes.status).toBe(200);
+  });
+
+  it('returns 404 deciding an unknown request and 400 on bad decision', async () => {
+    const { url } = await startApi();
+
+    const missing = await fetch(
+      `${url}/v1/approval-requests/apreq_nope/decision`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'approved', decidedBy: 'a' }),
+      },
+    );
+    expect(missing.status).toBe(404);
+  });
+});

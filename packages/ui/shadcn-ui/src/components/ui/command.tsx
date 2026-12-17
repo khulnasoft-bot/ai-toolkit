@@ -2,7 +2,7 @@
 
 import { Command as CommandPrimitive } from 'cmdk';
 import { SearchIcon } from 'lucide-react';
-import type * as React from 'react';
+import * as React from 'react';
 
 import { cn } from '../../lib/utils';
 import {
@@ -13,19 +13,29 @@ import {
   DialogTitle,
 } from './dialog';
 
-function Command({
-  className,
-  ...props
-}: React.ComponentProps<typeof CommandPrimitive>) {
-  return (
-    <CommandPrimitive
-      data-slot="command"
-      className={cn(
-        'bg-popover text-popover-foreground flex h-full w-full flex-col overflow-hidden rounded-md',
-        className,
-      )}
-      {...props}
-    />
+// CommandPrimitive from cmdk has children typed differently than React 19's ReactNode
+// (which includes bigint). Use a local props type and cast to avoid mismatch.
+interface CommandProps {
+  className?: string;
+  children?: React.ReactNode;
+  // Other CommandPrimitive props are passed through
+  [key: string]: unknown;
+}
+
+function Command({ className, children, ...props }: CommandProps) {
+  const commandProps = {
+    'data-slot': 'command' as const,
+    className: cn(
+      'bg-popover text-popover-foreground flex h-full w-full flex-col overflow-hidden rounded-md',
+      className,
+    ),
+    ...props,
+  };
+  const CommandComponent = CommandPrimitive as unknown as React.ComponentType<any>;
+  return React.createElement(
+    CommandComponent,
+    commandProps,
+    children,
   );
 }
 

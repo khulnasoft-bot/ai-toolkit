@@ -133,6 +133,58 @@ describe('snapshot acquisition', () => {
     ).rejects.toThrow(/url/);
   });
 
+  it('publishes a tarball on miss and serves later acquires without cloning', async () => {
+    const { repo, sha } = makeRepo();
+    const storeRoot = mkdtempSync(join(tmpdir(), 'aitk-snap-store-'));
+    dirs.push(storeRoot);
+    const objectStore = createFsObjectStore({ root: storeRoot });
+    const request = {
+      repositoryId: 'repo_cached',
+      url: repo,
+      commitSha: sha,
+    };
+
+    // Miss: clones, verifies, publishes the tarball.
+    const first = await acquireSnapshot(request, { objectStore });
+    try {
+      expect(first.uri).toBeDefined();
+      expect(first.tarballSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(git(first.path, ['rev-parse', 'HEAD'])).toBe(sha);
+    } finally {
+      await first.dispose();
+    }
+    const key = `snapshots/repo_cached/${sha}/tree.tar`;
+    expect(await objectStore.exists(key)).toBe(true);
+
+    // Hit: extracts the tarball — no .git metadata, same tree.
+    const second = await acquireSnapshot(request, { objectStore });
+    try {
+      expect(second.tarballSha256).toBe(first.tarballSha256);
+      expect(existsSync(join(second.path, 'a.txt'))).toBe(true);
+      expect(existsSync(join(second.path, 'b.txt'))).toBe(true);
+      expect(existsSync(join(second.path, '.git'))).toBe(false);
+    } finally {
+      await second.dispose();
+    }
+  });
+
+  it('indexRemote with an object store persists the snapshot tarball', async () => {
+    const { repo, sha } = makeRepo();
+    const storeRoot = mkdtempSync(join(tmpdir(), 'aitk-snap-store-'));
+    dirs.push(storeRoot);
+    const objectStore = createFsObjectStore({ root: storeRoot });
+    const indexer = createRepositoryIndexer({ objectStore });
+    const result = await indexer.indexRemote({
+      repositoryId: 'repo_remote_store',
+      url: repo,
+      commitSha: sha,
+    });
+    expect(result.index.commitSha).toBe(sha);
+    expect(
+      await objectStore.exists(`snapshots/repo_remote_store/${sha}/tree.tar`),
+    ).toBe(true);
+  });
+
   it('indexRemote produces an index bound to the pinned SHA', async () => {
     const { repo, sha } = makeRepo();
     const indexer = createRepositoryIndexer();

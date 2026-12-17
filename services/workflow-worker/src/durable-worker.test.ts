@@ -168,10 +168,11 @@ describePg('workflow worker on the durable engine', () => {
       expect(steps.rows.every(r => r.status === 'completed')).toBe(true);
 
       // Every agent assignment was memoized under agent_runs.idempotency_key.
+      // Keys are stable across runs: `${taskId}:${planId}:level_i:stepId`.
       const memoRuns = await pool!.query(
         `select idempotency_key from agent_runs
          where idempotency_key like $1`,
-        [`${runs.rows[0].id}:%`],
+        [`${task.taskId}:%`],
       );
       expect(memoRuns.rows.length).toBe(result.agentOutcomes.length);
     } finally {

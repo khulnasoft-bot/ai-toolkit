@@ -1,13 +1,16 @@
 import {
   createId,
   ID_PREFIXES,
+  isTerminalTaskStatus,
   type AgentOutcome,
   type TaskSpec,
+  type TaskStatus,
 } from '@ai-toolkit/platform-contracts';
 import {
   createHeuristicPlanner,
   type PlanGraph,
   type PlanStep,
+  type TaskPlanner,
 } from '@ai-toolkit/platform-agent-planner';
 import {
   createAgentRuntime,
@@ -152,7 +155,7 @@ export interface WorkerDeps {
   router?: ModelRouter;
   tools?: ToolRegistry;
   agentRuntime?: AgentRuntime;
-  planner?: ReturnType<typeof createHeuristicPlanner>;
+  planner?: TaskPlanner;
   /** Workspace backend; defaults to local git worktrees (dev). Use the
    *  container backend for untrusted execution (decision D3). */
   workspaceBackend?: WorkspaceBackend;
@@ -230,9 +233,45 @@ export function createWorkflowWorker(deps: WorkerDeps) {
     const stored = await deps.controlPlane.getTask(taskId);
     if (!stored) throw new Error(`task ${taskId} not found`);
     const task = stored.task;
+
+    // Crash-resume: a task found in an intermediate state continues from
+    // that phase instead of restarting. Terminal states and
+    // waiting_approval are not worker-owned — return without touching them.
+    const entryStatus = task.status;
+    if (
+      isTerminalTaskStatus(entryStatus) ||
+      entryStatus === 'waiting_approval'
+    ) {
+      return {
+        taskId,
+        status: entryStatus,
+        agentOutcomes: [],
+        artifactIds: [],
+      };
+    }
+    // Forward-only phase order for resumable states. `needs_changes` is
+    // handled explicitly (it must pass through `planning` again).
+    const PHASE_ORDER: Partial<Record<TaskStatus, number>> = {
+      submitted: 0,
+      validating: 1,
+      queued: 2,
+      planning: 3,
+      running: 4,
+      verifying: 5,
+    };
+    let phase = PHASE_ORDER[entryStatus] ?? 0;
+    const advance = async (
+      to: TaskStatus,
+      payload?: Record<string, unknown>,
+    ) => {
+      const order = PHASE_ORDER[to];
+      if (order !== undefined && order <= phase) return;
+      await transition(to, payload);
+      if (order !== undefined) phase = order;
+    };
     const result: TaskRunResult = {
       taskId,
-      status: 'running',
+      status: entryStatus,
       agentOutcomes: [],
       artifactIds: [],
     };
@@ -254,20 +293,30 @@ export function createWorkflowWorker(deps: WorkerDeps) {
     let workspace: WorkspacePort | undefined;
     try {
       await leases.assertCurrent(lease);
-      await transition('validating', {
+      // `needs_changes` resumes through `planning` (the only legal exit).
+      if (entryStatus === 'needs_changes') {
+        await transition('planning', {
+          reason: 'resumed after verification requested changes',
+        });
+        phase = PHASE_ORDER.planning!;
+      }
+      await advance('validating', {
         by: 'workflow-worker',
         leaseId: lease.leaseId,
       });
-      await transition('queued');
-      await transition('planning');
+      await advance('queued');
+      await advance('planning');
 
-      // Materialize the isolated workspace at the pinned base SHA.
+      // Materialize the isolated workspace at the pinned base SHA. On
+      // resume, attach to the surviving worktree so uncommitted candidate
+      // edits are preserved; a missing workspace is recreated fresh.
       const repoPath = deps.repositoryPathFor?.(task);
       if (repoPath) {
         workspace = await workspaceBackend.create({
           workspaceId: task.taskId,
           repositoryPath: repoPath,
           baseSha: task.repository.baseSha,
+          reuseExisting: true,
         });
       }
 
@@ -407,7 +456,10 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           async (levelIndex, levelSteps, wctx) => {
             await runLevel(levelSteps, {
               signal: wctx.signal,
-              memoPrefix: `${wfRun.runId}:level_${levelIndex}`,
+              // Stable across durable runs of the same plan so a resumed
+              // task replays completed agent outcomes instead of
+              // re-calling models (crash-resume, OPEN-ISSUES #1).
+              memoPrefix: `${taskId}:${plan.planId}:level_${levelIndex}`,
             });
           },
         );
@@ -491,7 +543,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           const allCompleted = result.agentOutcomes.every(
             o => o.outcome.status === 'completed',
           );
-          await transition('verifying', {
+          await advance('verifying', {
             artifactIds: result.artifactIds,
             reason: 'no verification service configured',
           });
@@ -500,7 +552,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         const identity = await workspace.candidateIdentity();
         const artifactId = createId(ID_PREFIXES.artifact);
         result.artifactIds = [artifactId];
-        await transition('verifying', {
+        await advance('verifying', {
           artifactIds: result.artifactIds,
           candidateTreeSha: identity.treeSha,
           patchSha256: identity.patchSha256,
@@ -563,9 +615,14 @@ export function createWorkflowWorker(deps: WorkerDeps) {
       // that yield an identical candidate tree count as no-progress.
       const maxRepairs = deps.maxRepairCycles ?? 2;
       const maxNoProgress = deps.maxNoProgressRepairs ?? 1;
+      // A task resumed at `verifying` already executed its plan — verify the
+      // surviving candidate instead of re-running the plan. Later repair
+      // cycles always execute.
+      let skipExecution = entryStatus === 'verifying';
       let plan =
-        (await deps.controlPlane.getPlan(taskId)) ?? planner.plan(task);
-      result.planId = plan.planId;
+        (await deps.controlPlane.getPlan(taskId)) ??
+        (skipExecution ? undefined : await planner.plan(task));
+      result.planId = plan?.planId;
       let repairCycle = 0;
       let previousTreeSha: string | undefined;
       let noProgressStreak = 0;
@@ -576,12 +633,15 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           result.status = 'failed';
           return result;
         }
-        await transition('running', {
-          planId: plan.planId,
+        await advance('running', {
+          planId: plan?.planId,
           repairCycle,
           workspaceBackend: workspace?.backend,
         });
-        const exec = await executePlan(plan);
+        const exec = skipExecution
+          ? { verdict: 'completed' as const }
+          : await executePlan(plan!);
+        skipExecution = false;
         if (exec.verdict === 'cancelled' || signal.aborted) {
           await transition('cancelled');
           result.status = 'cancelled';
@@ -647,15 +707,20 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           previousCandidateTreeSha: priorTreeSha,
           reason: 'verification requested changes',
         });
-        plan = planner.plan(task);
+        phase = PHASE_ORDER.planning!;
+        plan = await planner.plan(task);
         result.planId = plan.planId;
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       try {
+        // Only mark the task failed while this worker still holds the
+        // lease — a superseded (zombie) worker must not fail a task that a
+        // new lease holder is actively driving.
+        await leases.assertCurrent(lease);
         await transition('failed', { reason: message });
       } catch {
-        // best-effort status update
+        // stale lease or best-effort status update failed
       }
       result.status = 'failed';
       return result;

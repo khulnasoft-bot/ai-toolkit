@@ -1,6 +1,8 @@
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import {
   ARTIFACT_SCHEMA_VERSION,
+  type ApprovalRequest,
+  type ApprovalRequestStatus,
   type EventEnvelope,
   type TaskArtifact,
   type TaskSpec,
@@ -49,6 +51,29 @@ interface ApprovalRow {
   target_branch: string | null;
   created_at: Date;
 }
+
+interface ApprovalRequestRow {
+  id: string;
+  task_id: string;
+  action: string;
+  status: string;
+  repository_id: string | null;
+  base_sha: string | null;
+  candidate_tree_sha: string | null;
+  target_branch: string | null;
+  manifest_id: string | null;
+  requested_by: string | null;
+  requested_at: Date;
+  expires_at: Date | null;
+  decided_by: string | null;
+  decided_at: Date | null;
+  decision_reason: string | null;
+  approval_id: string | null;
+}
+
+const APPROVAL_REQUEST_COLUMNS = `id, task_id, action, status, repository_id,
+  base_sha, candidate_tree_sha, target_branch, manifest_id, requested_by,
+  requested_at, expires_at, decided_by, decided_at, decision_reason, approval_id`;
 
 type Queryable = Pool | PoolClient;
 
@@ -115,6 +140,27 @@ function approvalFromRow(row: ApprovalRow): StoredApproval {
   };
 }
 
+function approvalRequestFromRow(row: ApprovalRequestRow): ApprovalRequest {
+  return {
+    requestId: row.id,
+    taskId: row.task_id,
+    action: row.action as ApprovalRequest['action'],
+    status: row.status as ApprovalRequestStatus,
+    repositoryId: row.repository_id ?? undefined,
+    baseSha: row.base_sha ?? undefined,
+    candidateTreeSha: row.candidate_tree_sha ?? undefined,
+    targetBranch: row.target_branch ?? undefined,
+    manifestId: row.manifest_id ?? undefined,
+    requestedBy: row.requested_by ?? undefined,
+    requestedAt: row.requested_at.toISOString(),
+    expiresAt: row.expires_at?.toISOString(),
+    decidedBy: row.decided_by ?? undefined,
+    decidedAt: row.decided_at?.toISOString(),
+    decisionReason: row.decision_reason ?? undefined,
+    approvalId: row.approval_id ?? undefined,
+  };
+}
+
 /**
  * Postgres-backed TaskStore (blueprint `08`: PostgreSQL owns durable business
  * records). Maps the store port onto the `infra/database` schema: tasks.spec
@@ -163,6 +209,19 @@ export function createPostgresTaskStore(
     },
 
     getPlan,
+
+    async listByStatus(status) {
+      const res = await pool.query<TaskRow>(
+        'select spec from tasks where status = $1 order by created_at asc',
+        [status],
+      );
+      return Promise.all(
+        res.rows.map(async row => ({
+          task: row.spec,
+          events: await loadEvents(row.spec.taskId),
+        })),
+      );
+    },
 
     async listByProject(projectId) {
       const res = await pool.query<TaskRow>(
@@ -319,6 +378,73 @@ export function createPostgresTaskStore(
         [taskId],
       );
       return res.rows.map(approvalFromRow);
+    },
+
+    async saveApprovalRequest(request) {
+      await pool.query(
+        `insert into approval_requests
+           (id, task_id, action, status, repository_id, base_sha,
+            candidate_tree_sha, target_branch, manifest_id, requested_by,
+            requested_at, expires_at, decided_by, decided_at, decision_reason,
+            approval_id, created_at, updated_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                 $15, $16, $17, $18)
+         on conflict (id) do update set
+           status = excluded.status,
+           decided_by = excluded.decided_by,
+           decided_at = excluded.decided_at,
+           decision_reason = excluded.decision_reason,
+           approval_id = excluded.approval_id,
+           updated_at = excluded.updated_at`,
+        [
+          request.requestId,
+          request.taskId,
+          request.action,
+          request.status,
+          request.repositoryId ?? null,
+          request.baseSha ?? null,
+          request.candidateTreeSha ?? null,
+          request.targetBranch ?? null,
+          request.manifestId ?? null,
+          request.requestedBy ?? null,
+          request.requestedAt,
+          request.expiresAt ?? null,
+          request.decidedBy ?? null,
+          request.decidedAt ?? null,
+          request.decisionReason ?? null,
+          request.approvalId ?? null,
+          request.requestedAt,
+          new Date().toISOString(),
+        ],
+      );
+    },
+
+    async getApprovalRequest(requestId) {
+      const res = await pool.query<ApprovalRequestRow>(
+        `select ${APPROVAL_REQUEST_COLUMNS} from approval_requests where id = $1`,
+        [requestId],
+      );
+      const row = res.rows[0];
+      return row ? approvalRequestFromRow(row) : undefined;
+    },
+
+    async listApprovalRequests(filter = {}) {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (filter.taskId) {
+        params.push(filter.taskId);
+        clauses.push(`task_id = $${params.length}`);
+      }
+      if (filter.status) {
+        params.push(filter.status);
+        clauses.push(`status = $${params.length}`);
+      }
+      const where = clauses.length ? `where ${clauses.join(' and ')}` : '';
+      const res = await pool.query<ApprovalRequestRow>(
+        `select ${APPROVAL_REQUEST_COLUMNS} from approval_requests ${where} order by requested_at asc`,
+        params,
+      );
+      return res.rows.map(approvalRequestFromRow);
     },
 
     async save(next, expectedVersion) {

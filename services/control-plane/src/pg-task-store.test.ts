@@ -45,6 +45,12 @@ suite('postgres task store', () => {
     );
     // Tests use unique project/task ids per run; clean slate for this suite.
     await pool.query("delete from task_events where task_id like 'task_%'");
+    await pool.query(
+      "delete from outbox_events where aggregate_id like 'task_%'",
+    );
+    await pool.query(
+      "delete from approval_requests where task_id like 'task_%'",
+    );
     await pool.query("delete from approvals where task_id like 'task_%'");
     await pool.query("delete from artifacts where task_id like 'task_%'");
     await pool.query("delete from task_plans where task_id like 'task_%'");

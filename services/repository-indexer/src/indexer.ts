@@ -80,9 +80,10 @@ function resolveHead(rootPath: string): string | undefined {
  */
 export interface RepositoryIndexerOptions {
   /**
-   * When set, the serialized index is also stored as a content-addressed
-   * blob (`indexes/<repositoryId>/<commitSha>/<sha256>.json`) and the
-   * artifact ref carries its `uri`.
+   * When set, index payloads are persisted as content-addressed blobs
+   * (`indexes/<repositoryId>/<commitSha>/<sha256>.json`), snapshot trees as
+   * `git archive` tarballs (`snapshots/<repositoryId>/<commitSha>/tree.tar`,
+   * served without cloning on cache hits), and artifact refs carry `uri`s.
    */
   objectStore?: ObjectStore;
 }
@@ -128,10 +129,13 @@ export function createRepositoryIndexer(
       };
     },
 
-    acquire: request => acquireSnapshot(request),
+    acquire: request =>
+      acquireSnapshot(request, { objectStore: options.objectStore }),
 
     async indexRemote(job) {
-      const snapshot = await acquireSnapshot(job);
+      const snapshot = await acquireSnapshot(job, {
+        objectStore: options.objectStore,
+      });
       try {
         const result = await this.run({
           repositoryId: job.repositoryId,

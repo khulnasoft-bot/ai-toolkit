@@ -1,0 +1,296 @@
+import { readFile } from 'node:fs/promises';
+import { createPrivateKey, type KeyObject } from 'node:crypto';
+import {
+  createControlPlane,
+  createInMemoryTaskStore,
+  createPostgresTaskStore,
+  type ControlPlane,
+} from '@ai-toolkit/control-plane';
+import {
+  createTaskPoller,
+  createWorkflowWorker,
+  createLeaseManager,
+  createPostgresLeaseManager,
+  createDurableWorkerStack,
+  type TaskPoller,
+  type WorkflowWorker,
+} from '@ai-toolkit/workflow-worker';
+import {
+  createHeuristicPlanner,
+  createModelPlanner,
+} from '@ai-toolkit/platform-agent-planner';
+import {
+  createAiToolkitModelPort,
+  createFakeModelPort,
+  type ModelPort,
+} from '@ai-toolkit/platform-model-adapters';
+import {
+  createModelRouter,
+  type ModelDescriptor,
+  type ModelRouter,
+} from '@ai-toolkit/platform-model-router';
+import { createInMemoryWorkflowEngine } from '@ai-toolkit/platform-workflow';
+import {
+  createVerificationService,
+  type CommandCheck,
+  type VerificationService,
+} from '@ai-toolkit/verification-service';
+import { createOpenAI } from '@ai-toolkit/openai';
+import { createAnthropic } from '@ai-toolkit/anthropic';
+import type { LanguageModelV3 } from '@ai-toolkit/provider';
+import type { TaskSpec } from '@ai-toolkit/platform-contracts';
+
+export interface WorkerEnv {
+  [key: string]: string | undefined;
+}
+
+export interface ModelComposition {
+  models: Record<string, ModelPort>;
+  router: ModelRouter;
+  /** The primary model port (for an optional model-driven planner). */
+  primary?: ModelPort;
+}
+
+export interface WorkerComposition {
+  controlPlane: ControlPlane;
+  worker: WorkflowWorker;
+  poller: TaskPoller;
+  /** True when DATABASE_URL-backed stores/engine/leases are in use. */
+  durable: boolean;
+  close(): Promise<void>;
+}
+
+const log = {
+  info: (msg: string) => console.log(`[worker] ${msg}`),
+  warn: (msg: string) => console.warn(`[worker] ${msg}`),
+};
+
+/**
+ * Resolves local repository checkouts for tasks. Mirrors the api publisher
+ * convention: `AITK_REPOSITORY_PATHS` (JSON repoId→path) wins over the
+ * single-checkout `AITK_REPOSITORY_ROOT` dev fallback.
+ */
+export function repositoryPathForFromEnv(
+  env: WorkerEnv,
+): ((task: TaskSpec) => string | undefined) | undefined {
+  const explicit = env.AITK_REPOSITORY_PATHS
+    ? (JSON.parse(env.AITK_REPOSITORY_PATHS) as Record<string, string>)
+    : undefined;
+  const root = env.AITK_REPOSITORY_ROOT;
+  if (!explicit && !root) return undefined;
+  return task => explicit?.[task.repository.repositoryId] ?? root;
+}
+
+/**
+ * Composes ModelPorts + a ModelRouter from env. Supported providers:
+ * `openai`, `anthropic`, and `fake` (deterministic dev model).
+ *
+ * Env contract:
+ * - `AITK_MODEL_PROVIDER` = openai | anthropic | fake (unset → fake + warning)
+ * - `AITK_MODEL_ID` — provider model id (e.g. `gpt-4o`, `claude-sonnet-4-5`)
+ * - `AITK_MODEL_BASE_URL` — optional provider endpoint override
+ * - API keys: `AITK_<PROVIDER>_API_KEY` falls back to the provider-standard
+ *   `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`.
+ * - `AITK_MODEL_QUALITY_TIER` (number), `AITK_MODEL_CONTEXT_TOKENS` —
+ *   optional descriptor hints.
+ */
+export function createModelsFromEnv(
+  env: WorkerEnv = process.env,
+): ModelComposition {
+  const provider = env.AITK_MODEL_PROVIDER ?? 'fake';
+  const modelId = env.AITK_MODEL_ID ?? 'test-model';
+  const modelRef = `${provider}:${modelId}`;
+  const qualityTier = env.AITK_MODEL_QUALITY_TIER
+    ? Number(env.AITK_MODEL_QUALITY_TIER)
+    : undefined;
+  const contextWindowTokens = env.AITK_MODEL_CONTEXT_TOKENS
+    ? Number(env.AITK_MODEL_CONTEXT_TOKENS)
+    : undefined;
+
+  let port: ModelPort;
+  if (provider === 'fake') {
+    if (!env.AITK_MODEL_PROVIDER) {
+      log.warn(
+        'AITK_MODEL_PROVIDER unset — using the deterministic fake model (dev only)',
+      );
+    }
+    port = createFakeModelPort({ modelRef });
+  } else if (provider === 'openai' || provider === 'anthropic') {
+    const upper = provider.toUpperCase();
+    const apiKey = env[`AITK_${upper}_API_KEY`] ?? env[`${upper}_API_KEY`];
+    if (!apiKey) {
+      throw new Error(
+        `AITK_MODEL_PROVIDER=${provider} requires AITK_${upper}_API_KEY or ${upper}_API_KEY`,
+      );
+    }
+    const baseURL = env.AITK_MODEL_BASE_URL;
+    const sdk =
+      provider === 'openai'
+        ? createOpenAI({ apiKey, baseURL })
+        : createAnthropic({ apiKey, baseURL });
+    // Provider model-id unions are closed; env-configured ids are validated
+    // by the provider at request time.
+    const languageModel = (
+      sdk as unknown as { chat(modelId: string): LanguageModelV3 }
+    ).chat(modelId);
+    port = createAiToolkitModelPort({ model: languageModel, modelRef });
+  } else {
+    throw new Error(`unsupported AITK_MODEL_PROVIDER '${provider}'`);
+  }
+
+  const descriptor: ModelDescriptor = {
+    modelRef,
+    provider,
+    capabilities: {
+      text: true,
+      tools: true,
+      vision: false,
+      structuredOutput: false,
+      streaming: false,
+    },
+    limits: { contextWindowTokens },
+    cost: {},
+    qualityTier,
+    healthy: true,
+  };
+  return {
+    models: { [modelRef]: port },
+    router: createModelRouter([descriptor]),
+    primary: port,
+  };
+}
+
+/**
+ * Verification service from env. `AITK_VERIFICATION_PRIVATE_KEY_PATH` (or
+ * `_PRIVATE_KEY` PEM) selects a persistent ed25519 signing key so manifests
+ * stay verifiable by the api publisher across restarts; otherwise an
+ * ephemeral keypair is generated (dev). `AITK_VERIFICATION_CHECKS` accepts a
+ * JSON array of `{id, command, timeoutMs?}` shell checks.
+ */
+export async function createVerificationFromEnv(
+  env: WorkerEnv = process.env,
+): Promise<VerificationService> {
+  let signingKey: KeyObject | undefined;
+  const keyPath = env.AITK_VERIFICATION_PRIVATE_KEY_PATH;
+  const keyPem = env.AITK_VERIFICATION_PRIVATE_KEY;
+  if (keyPath) {
+    signingKey = createPrivateKey(await readFile(keyPath, 'utf8'));
+  } else if (keyPem) {
+    signingKey = createPrivateKey(keyPem);
+  }
+  const checks = env.AITK_VERIFICATION_CHECKS
+    ? (JSON.parse(env.AITK_VERIFICATION_CHECKS) as CommandCheck[])
+    : undefined;
+  return createVerificationService({
+    verifierIdentity: env.AITK_VERIFICATION_IDENTITY ?? 'workflow-worker',
+    signingKey,
+    policy:
+      checks || env.AITK_VERIFICATION_POLICY_VERSION
+        ? {
+            policyVersion:
+              env.AITK_VERIFICATION_POLICY_VERSION ?? 'env-checks-1',
+            checks: checks ?? [],
+          }
+        : undefined,
+  });
+}
+
+/**
+ * Composition root for the deployed worker process. With `DATABASE_URL` the
+ * task store, durable workflow engine, agent-run memo and leases are all
+ * Postgres-backed; without it everything is in-memory (single-process dev).
+ */
+export async function createWorkerFromEnv(
+  env: WorkerEnv = process.env,
+): Promise<WorkerComposition> {
+  const connectionString = env.DATABASE_URL;
+  const durable = Boolean(connectionString);
+  const workerId = env.AITK_WORKER_ID;
+
+  const store = connectionString
+    ? createPostgresTaskStore({ connectionString })
+    : createInMemoryTaskStore();
+  const controlPlane = createControlPlane({ store });
+
+  const models = createModelsFromEnv(env);
+  const verification = await createVerificationFromEnv(env);
+  const repositoryPathFor = repositoryPathForFromEnv(env);
+
+  // Model-driven planner is opt-in: AITK_MODEL_PLANNER=1 uses the primary
+  // model with the heuristic planner as fallback.
+  const planner =
+    env.AITK_MODEL_PLANNER === '1' && models.primary
+      ? createModelPlanner({
+          model: models.primary,
+          fallback: createHeuristicPlanner(),
+        })
+      : undefined;
+
+  const closers: Array<() => Promise<void>> = [];
+  let workerDeps: Parameters<typeof createWorkflowWorker>[0];
+
+  if (connectionString) {
+    const stack = createDurableWorkerStack({ connectionString, workerId });
+    const leases = createPostgresLeaseManager({
+      connectionString,
+      workerId,
+    });
+    closers.push(
+      () => stack.close(),
+      () => leases.close(),
+    );
+    workerDeps = {
+      controlPlane,
+      engine: createInMemoryWorkflowEngine(), // unused on the durable path
+      durableEngine: stack.durableEngine,
+      planLevelExecutor: stack.planLevelExecutor,
+      agentRunMemo: stack.agentRunMemo,
+      models: models.models,
+      router: models.router,
+      planner,
+      repositoryPathFor,
+      verification,
+      leases,
+    };
+  } else {
+    const leases = createLeaseManager();
+    workerDeps = {
+      controlPlane,
+      engine: createInMemoryWorkflowEngine(),
+      models: models.models,
+      router: models.router,
+      planner,
+      repositoryPathFor,
+      verification,
+      leases,
+    };
+  }
+
+  const worker = createWorkflowWorker(workerDeps);
+  const poller = createTaskPoller({
+    store,
+    runTask: (taskId, signal) => worker.runTask(taskId, signal),
+    intervalMs: env.AITK_WORKER_POLL_MS
+      ? Number(env.AITK_WORKER_POLL_MS)
+      : undefined,
+    concurrency: env.AITK_WORKER_CONCURRENCY
+      ? Number(env.AITK_WORKER_CONCURRENCY)
+      : undefined,
+    onError: (taskId, error) =>
+      log.warn(`task ${taskId} failed: ${String(error)}`),
+  });
+
+  if ('close' in store) {
+    closers.push(() => (store as { close(): Promise<void> }).close());
+  }
+  return {
+    controlPlane,
+    worker,
+    poller,
+    durable,
+    async close() {
+      await poller.stop();
+      for (const close of closers) await close();
+    },
+  };
+}

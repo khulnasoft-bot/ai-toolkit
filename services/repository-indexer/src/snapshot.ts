@@ -1,14 +1,24 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { createId, ID_PREFIXES } from '@ai-toolkit/platform-contracts';
+import type { ObjectStore } from '@ai-toolkit/platform-object-store';
 
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_TIMEOUT_MS = 300_000;
 const SHA_PATTERN = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+
+/** Object-store key for a pinned snapshot tree tarball. */
+export function snapshotTarballKey(
+  repositoryId: string,
+  commitSha: string,
+): string {
+  return `snapshots/${repositoryId}/${commitSha}/tree.tar`;
+}
 
 export interface SnapshotRequest {
   repositoryId: string;
@@ -38,7 +48,20 @@ export interface RepositorySnapshot {
   /** Absolute path of the pinned checkout. */
   path: string;
   acquiredAt: string;
+  /** Object-store locator when the snapshot was served from/published to a store. */
+  uri?: string;
+  /** sha256 of the stored tarball, when object-store backed. */
+  tarballSha256?: string;
   dispose(): Promise<void>;
+}
+
+export interface AcquireSnapshotOptions {
+  /**
+   * When set, snapshots are backed by object storage: a hit extracts a
+   * `git archive` tarball of the pinned tree (no clone); a miss clones,
+   * verifies HEAD, publishes the tarball, and returns the live checkout.
+   */
+  objectStore?: ObjectStore;
 }
 
 async function git(
@@ -55,17 +78,21 @@ async function git(
 }
 
 /**
- * Acquires a snapshot by cloning `url` and checking out the pinned `commitSha`.
- * The resulting HEAD is verified byte-for-byte against the requested SHA — a
- * mismatch or unresolvable revision fails closed and the partial checkout is
- * removed.
+ * Acquires a snapshot pinned at an exact commit SHA (blueprint `04` §3).
  *
- * This is the dev/small-repo path: it performs a full clone. Production
- * snapshot acquisition should add a mirror/cache layer and object-storage
- * backing behind the same request/response shape.
+ * Without an `objectStore` this clones `url` and checks out `commitSha`,
+ * verifying HEAD byte-for-byte — the dev/small-repo path.
+ *
+ * With an `objectStore`, the pinned tree is stored once as a `git archive`
+ * tarball at `snapshots/<repositoryId>/<commitSha>/tree.tar`. Cache hits
+ * extract the tarball — no clone, no network — while misses clone, verify,
+ * publish, and return the live checkout. Store-served snapshots carry `uri`
+ * and `tarballSha256`; they contain no `.git` metadata, so integrity is
+ * anchored by the content-pinned key rather than a HEAD re-check.
  */
 export async function acquireSnapshot(
   request: SnapshotRequest,
+  options: AcquireSnapshotOptions = {},
 ): Promise<RepositorySnapshot> {
   const { repositoryId, url, commitSha } = request;
   if (!repositoryId?.trim()) {
@@ -91,6 +118,40 @@ export async function acquireSnapshot(
     await rm(removePath, { recursive: true, force: true });
   };
 
+  const store = options.objectStore;
+  const tarballKey = snapshotTarballKey(repositoryId, commitSha);
+
+  // Object-store hit: extract the pinned tarball, no clone required.
+  if (store && (await store.exists(tarballKey))) {
+    try {
+      const object = await store.get(tarballKey);
+      if (!object) throw new Error(`snapshot tarball vanished: ${tarballKey}`);
+      await mkdir(path, { recursive: true });
+      const tarPath = join(baseDir, `${snapshotId}.tar`);
+      await writeFile(tarPath, object.body);
+      try {
+        await execFileAsync('tar', ['-xf', tarPath, '-C', path], {
+          timeout: timeoutMs,
+        });
+      } finally {
+        await rm(tarPath, { force: true });
+      }
+      return {
+        snapshotId,
+        repositoryId,
+        url,
+        commitSha,
+        path,
+        acquiredAt: new Date().toISOString(),
+        tarballSha256: createHash('sha256').update(object.body).digest('hex'),
+        dispose,
+      };
+    } catch (err) {
+      await dispose();
+      throw err;
+    }
+  }
+
   try {
     await mkdir(baseDir, { recursive: true });
     await git(['clone', '--quiet', url, path], undefined, timeoutMs);
@@ -106,6 +167,39 @@ export async function acquireSnapshot(
       throw new Error(
         `snapshot HEAD ${head} does not match requested commitSha ${commitSha}`,
       );
+    }
+
+    // Publish the pinned tree as a tarball for future cache hits. Failure
+    // to publish is non-fatal — the live checkout is still valid.
+    if (store) {
+      try {
+        const tarPath = join(baseDir, `${snapshotId}.tar`);
+        await git(
+          ['-C', path, 'archive', '--format=tar', '--output', tarPath, 'HEAD'],
+          undefined,
+          timeoutMs,
+        );
+        const tarball = await readFile(tarPath);
+        await rm(tarPath, { force: true });
+        const stored = await store.put({
+          key: tarballKey,
+          body: tarball,
+          contentType: 'application/x-tar',
+        });
+        return {
+          snapshotId,
+          repositoryId,
+          url,
+          commitSha,
+          path,
+          acquiredAt: new Date().toISOString(),
+          uri: stored.uri,
+          tarballSha256: stored.sha256,
+          dispose,
+        };
+      } catch {
+        // fall through to the plain snapshot return
+      }
     }
   } catch (err) {
     await dispose();

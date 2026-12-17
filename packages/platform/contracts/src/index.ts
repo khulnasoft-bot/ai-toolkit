@@ -6,3 +6,4 @@ export * from './event-envelope';
 export * from './verification-manifest';
 export * from './artifact';
 export * from './approval';
+export * from './approval-request';

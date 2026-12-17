@@ -6,6 +6,8 @@ import {
 } from 'node:http';
 import type { ControlPlane } from '@ai-toolkit/control-plane';
 import {
+  ApprovalRequestNotFoundError,
+  ApprovalRequestStateError,
   ApprovalRequiredError,
   ApprovalStateError,
   PlanCreationConflictError,
@@ -20,6 +22,10 @@ import {
   ValidationError,
 } from '@ai-toolkit/platform-domain';
 import type { ApprovalGrantInput } from '@ai-toolkit/control-plane';
+import type {
+  ApprovalRequestDecision,
+  ApprovalRequestStatus,
+} from '@ai-toolkit/platform-contracts';
 import {
   isTerminalTaskStatus,
   type EventEnvelope,
@@ -200,8 +206,43 @@ export function createApiServer(options: ApiServerOptions): Server {
         return send(res, 200, { tasks: tasks.map(t => t.task) });
       }
 
+      // GET /v1/approval-requests?status=pending&taskId=...
+      // POST /v1/approval-requests/:id/decision
+      const requestMatch = path.match(
+        /^\/v1\/approval-requests(?:\/([^/]+)\/decision)?$/,
+      );
+      if (requestMatch) {
+        const requestId = requestMatch[1]
+          ? decodeURIComponent(requestMatch[1])
+          : undefined;
+
+        if (req.method === 'GET' && !requestId) {
+          const status = url.searchParams.get('status');
+          const taskId = url.searchParams.get('taskId') ?? undefined;
+          const requests = await controlPlane.listApprovalRequests({
+            taskId,
+            status: (status as ApprovalRequestStatus | null) ?? undefined,
+          });
+          return send(res, 200, { requests });
+        }
+
+        if (req.method === 'POST' && requestId) {
+          const body = (await readBody(
+            req,
+            maxBody,
+          )) as ApprovalRequestDecision;
+          const request = await controlPlane.decideApprovalRequest(
+            requestId,
+            body,
+          );
+          return send(res, 200, { request });
+        }
+
+        return sendError(res, 404, 'not_found', 'unknown route');
+      }
+
       const taskMatch = path.match(
-        /^\/v1\/tasks\/([^/]+)(\/(events\/stream|events|cancel|plan|artifacts|approvals|publish))?$/,
+        /^\/v1\/tasks\/([^/]+)(\/(events\/stream|events|cancel|plan|artifacts|approvals|approval-requests|publish))?$/,
       );
       if (taskMatch) {
         const taskId = decodeURIComponent(taskMatch[1]);
@@ -253,6 +294,20 @@ export function createApiServer(options: ApiServerOptions): Server {
           return send(res, 201, { approval });
         }
 
+        if (req.method === 'GET' && sub === 'approval-requests') {
+          const requests = await controlPlane.listApprovalRequests({ taskId });
+          return send(res, 200, { requests });
+        }
+
+        if (req.method === 'POST' && sub === 'approval-requests') {
+          const body = ((await readBody(req, maxBody)) ?? {}) as {
+            requestedBy?: string;
+            expiresAt?: string;
+          };
+          const request = await controlPlane.requestApproval(taskId, body);
+          return send(res, 201, { request });
+        }
+
         if (req.method === 'POST' && sub === 'publish') {
           const body = ((await readBody(req, maxBody)) ?? {}) as {
             approvalId?: string;
@@ -282,6 +337,9 @@ export function createApiServer(options: ApiServerOptions): Server {
       if (error instanceof TaskNotFoundError) {
         return sendError(res, 404, 'not_found', error.message);
       }
+      if (error instanceof ApprovalRequestNotFoundError) {
+        return sendError(res, 404, 'not_found', error.message);
+      }
       if (error instanceof PlanCreationConflictError) {
         return sendError(res, 409, 'conflict', error.message);
       }
@@ -291,6 +349,7 @@ export function createApiServer(options: ApiServerOptions): Server {
       if (
         error instanceof PublicationStateError ||
         error instanceof ApprovalStateError ||
+        error instanceof ApprovalRequestStateError ||
         error instanceof ApprovalRequiredError ||
         error instanceof VerifiedCandidateNotFoundError
       ) {

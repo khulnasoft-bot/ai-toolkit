@@ -13,6 +13,7 @@ export const ID_PREFIXES = {
   workerLease: 'lease',
   artifact: 'art',
   approval: 'appr',
+  approvalRequest: 'apreq',
   policyDecision: 'pdec',
   verification: 'ver',
   publication: 'pub',

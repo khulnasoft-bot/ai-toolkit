@@ -9,6 +9,14 @@ export interface WorkspaceSpec {
   baseSha: string;
   /** Optional branch name to base the workspace on instead of detached SHA. */
   baseRef?: string;
+  /**
+   * Resume semantics: when true, attach to an existing workspace at the
+   * derived root if it is still a valid git worktree (preserving any
+   * uncommitted candidate edits) instead of recreating it. Used when
+   * re-driving a task that was interrupted mid-run. When false or no
+   * workspace exists, a fresh one is created at `baseSha`.
+   */
+  reuseExisting?: boolean;
 }
 
 export interface CommandResult {

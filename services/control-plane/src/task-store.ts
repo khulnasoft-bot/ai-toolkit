@@ -1,4 +1,6 @@
 import type {
+  ApprovalRequest,
+  ApprovalRequestStatus,
   EventEnvelope,
   PublicationApproval,
   TaskArtifact,
@@ -25,6 +27,8 @@ export interface TaskStore {
   get(taskId: string): Promise<StoredTask | undefined>;
   getPlan(taskId: string): Promise<PlanGraph | undefined>;
   listByProject(projectId: string): Promise<StoredTask[]>;
+  /** Tasks in a given status, oldest first — used by worker pollers. */
+  listByStatus(status: TaskSpec['status']): Promise<StoredTask[]>;
   insert(record: StoredTask): Promise<void>;
   /**
    * Optional atomic variant of `insert` + `appendEvents(record.events)`:
@@ -42,6 +46,13 @@ export interface TaskStore {
   ): Promise<TaskArtifact | undefined>;
   saveApproval(approval: StoredApproval): Promise<void>;
   listApprovals(taskId: string): Promise<StoredApproval[]>;
+  /** Upserts an approval request by `requestId`. */
+  saveApprovalRequest(request: ApprovalRequest): Promise<void>;
+  getApprovalRequest(requestId: string): Promise<ApprovalRequest | undefined>;
+  listApprovalRequests(filter?: {
+    taskId?: string;
+    status?: ApprovalRequestStatus;
+  }): Promise<ApprovalRequest[]>;
   /**
    * Persists `next` iff the stored version still equals
    * `expectedVersion`. Returns false on concurrency conflict.

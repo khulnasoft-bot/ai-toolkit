@@ -11,7 +11,10 @@ Usage:
   aitk task cancel <task-id> [--json]
   aitk task artifacts <task-id> [--json]
   aitk task approve <task-id> --by <principal> [--expires <iso>] [--json]
+  aitk task request-approval <task-id> [--by <who>] [--expires <iso>] [--json]
   aitk task publish <task-id> [--approval <id>] [--json]
+  aitk approvals list [--status <s>] [--task <id>] [--json]
+  aitk approvals decide <request-id> --by <principal> [--reject] [--reason <text>] [--expires <iso>] [--json]
   aitk plan create <task-id> [--json]
   aitk plan show <task-id> [--json]
 `;
@@ -101,7 +104,9 @@ function requireFlag(flags: Map<string, string>, name: string): string {
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
   const [command, sub] = argv;
-  const rest = argv.slice(command === 'task' || command === 'plan' ? 2 : 1);
+  const rest = argv.slice(
+    command === 'task' || command === 'plan' || command === 'approvals' ? 2 : 1,
+  );
   const { flags, positional } = parseArgs(rest);
   const json = flags.has('json');
 
@@ -226,6 +231,22 @@ async function main(): Promise<number> {
       out(json, data);
       return 0;
     }
+    if (sub === 'request-approval') {
+      const id = positional[0];
+      if (!id) throw new Error('task id required');
+      const body: Record<string, string> = {};
+      const requestedBy = flags.get('by');
+      const expires = flags.get('expires');
+      if (requestedBy) body.requestedBy = requestedBy;
+      if (expires) body.expiresAt = expires;
+      const { data } = await api(
+        'POST',
+        `/v1/tasks/${encodeURIComponent(id)}/approval-requests`,
+        Object.keys(body).length ? body : undefined,
+      );
+      out(json, data);
+      return 0;
+    }
     if (sub === 'publish') {
       const id = positional[0];
       if (!id) throw new Error('task id required');
@@ -238,6 +259,38 @@ async function main(): Promise<number> {
       out(json, data);
       return 0;
     }
+  }
+
+  if (command === 'approvals') {
+    if (sub === 'list') {
+      const params = new URLSearchParams();
+      if (flags.get('status')) params.set('status', flags.get('status')!);
+      if (flags.get('task')) params.set('taskId', flags.get('task')!);
+      const qs = params.toString();
+      const { data } = await api(
+        'GET',
+        `/v1/approval-requests${qs ? `?${qs}` : ''}`,
+      );
+      out(json, data);
+      return 0;
+    }
+    if (sub === 'decide') {
+      const id = positional[0];
+      if (!id) throw new Error('approval request id required');
+      const { data } = await api(
+        'POST',
+        `/v1/approval-requests/${encodeURIComponent(id)}/decision`,
+        {
+          decision: flags.has('reject') ? 'rejected' : 'approved',
+          decidedBy: requireFlag(flags, 'by'),
+          reason: flags.get('reason'),
+          expiresAt: flags.get('expires'),
+        },
+      );
+      out(json, data);
+      return 0;
+    }
+    throw new Error(`unknown approvals subcommand: ${sub ?? '(none)'}`);
   }
 
   if (command === 'plan') {
