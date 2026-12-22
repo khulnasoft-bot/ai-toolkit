@@ -199,8 +199,15 @@ continuous intelligence until their prerequisites are in place.
   `createRecommendationStore` upserts by `dedupeKey` and preserves
   dismiss/act dispositions across re-derivation; `createMemoryStore` +
   `memoryIsStale` implement provenance-aware project memories with
-  `until-revision-change`/`ttl`/`manual` revalidation. In-memory only —
-  Postgres persistence, scheduled scans, and API surfacing are not yet wired.
+  `until-revision-change`/`ttl`/`manual` revalidation. Persistence:
+  migration `0007_intelligence.sql` (`project_memories`,
+  `project_recommendations`) + `createPostgresIntelligenceStores`
+  (control-plane, DATABASE_URL-gated tests in `pg-intelligence.test.ts`);
+  `ControlPlaneOptions.intelligence` injects the stores (in-memory
+  defaults). API: `GET/POST /v1/recommendations`,
+  `POST /v1/recommendations/:id/decision`, `GET/POST /v1/memories`,
+  `POST /v1/memories/:id/revalidate|retract`. Scheduled scan runners and
+  console surfacing are not yet wired.
 - Developer console (Phase 6): `apps/console` (`@ai-toolkit/console`) is a
   zero-dependency workbench — serves a single-page UI (tasks, plan, events,
   pending approvals with bound-candidate detail, project audit feed) and

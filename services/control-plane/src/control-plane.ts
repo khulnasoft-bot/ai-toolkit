@@ -33,6 +33,14 @@ import {
   type PlanGraph,
   type TaskPlanner,
 } from '@ai-toolkit/platform-agent-planner';
+import {
+  createMemoryStore,
+  createRecommendationStore,
+  type EngineeringRecommendation,
+  type MemoryEntry,
+  type MemoryStore,
+  type RecommendationStore,
+} from '@ai-toolkit/platform-intelligence';
 import type { StoredApproval, StoredTask, TaskStore } from './task-store';
 
 /** Request handed to the injected publisher port. Structurally identical to
@@ -113,6 +121,15 @@ export interface ControlPlaneOptions {
    * `decideApprovalRequest` when the decision does not supply `expiresAt`.
    */
   approvalValidityMs?: number;
+  /**
+   * Phase 7 intelligence stores. Defaults to in-memory implementations;
+   * composition roots inject `createPostgresIntelligenceStores` results when
+   * DATABASE_URL is set.
+   */
+  intelligence?: {
+    recommendations?: RecommendationStore;
+    memories?: MemoryStore;
+  };
 }
 
 export interface ControlPlane {
@@ -183,6 +200,52 @@ export interface ControlPlane {
     to: TaskStatus,
     payload?: Record<string, unknown>,
   ): Promise<StoredTask>;
+  /**
+   * Phase 7 intelligence: upsert derived recommendations (dedupe-keyed,
+   * dispositions preserved), list/query them, and record explicit
+   * dismiss/act decisions.
+   */
+  upsertRecommendations(
+    input: Array<
+      Omit<EngineeringRecommendation, 'createdAt' | 'updatedAt'> & {
+        createdAt?: string;
+      }
+    >,
+  ): Promise<EngineeringRecommendation[]>;
+  listRecommendations(filter?: {
+    repositoryId?: string;
+    projectId?: string;
+    status?: EngineeringRecommendation['status'];
+    kind?: EngineeringRecommendation['kind'];
+  }): Promise<EngineeringRecommendation[]>;
+  decideRecommendation(
+    recommendationId: string,
+    decision: {
+      status: Exclude<EngineeringRecommendation['status'], 'open'>;
+      decidedBy: string;
+      reason?: string;
+    },
+  ): Promise<EngineeringRecommendation | undefined>;
+  /** Project memories with provenance + revalidation policy. */
+  addMemory(input: {
+    projectId: string;
+    kind: MemoryEntry['kind'];
+    content: string;
+    provenance: MemoryEntry['provenance'];
+    revalidation: MemoryEntry['revalidation'];
+  }): Promise<MemoryEntry>;
+  listMemories(
+    projectId: string,
+    filter?: { status?: MemoryEntry['status'] },
+  ): Promise<MemoryEntry[]>;
+  revalidateMemory(
+    memoryId: string,
+    revision: string,
+  ): Promise<MemoryEntry | undefined>;
+  retractMemory(
+    memoryId: string,
+    reason?: string,
+  ): Promise<MemoryEntry | undefined>;
 }
 
 const STATUS_EVENT: Partial<Record<TaskStatus, DomainEventType>> = {
@@ -227,6 +290,9 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
     identity: 'local',
   };
   const clock = options.now ?? (() => new Date());
+  const recommendationStore =
+    options.intelligence?.recommendations ?? createRecommendationStore();
+  const memoryStore = options.intelligence?.memories ?? createMemoryStore();
 
   function envelope(
     record: StoredTask,
@@ -923,6 +989,28 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
       }
       return updated;
     },
+
+    async upsertRecommendations(input) {
+      const out: EngineeringRecommendation[] = [];
+      for (const rec of input) {
+        out.push(await recommendationStore.upsert(rec));
+      }
+      return out;
+    },
+
+    listRecommendations: filter => recommendationStore.list(filter),
+
+    decideRecommendation: (recommendationId, decision) =>
+      recommendationStore.decide(recommendationId, decision),
+
+    addMemory: input => memoryStore.add(input),
+
+    listMemories: (projectId, filter) => memoryStore.list(projectId, filter),
+
+    revalidateMemory: (memoryId, revision) =>
+      memoryStore.revalidate(memoryId, revision),
+
+    retractMemory: (memoryId, reason) => memoryStore.retract(memoryId, reason),
   };
 
   return controlPlane;

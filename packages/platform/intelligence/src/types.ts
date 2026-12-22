@@ -39,6 +39,9 @@ export interface EvidenceRef {
 export interface EngineeringRecommendation {
   recommendationId: string;
   repositoryId: string;
+  /** Owning project when known — set by the caller at upsert time (the
+   *  index itself is repository-scoped). Used for tenant-scoped queries. */
+  projectId?: string;
   /** Stable dedupe key — re-derivation upserts instead of duplicating. */
   dedupeKey: string;
   kind: RecommendationKind;
@@ -137,6 +140,7 @@ export interface RecommendationStore {
   get(recommendationId: string): Promise<EngineeringRecommendation | undefined>;
   list(filter?: {
     repositoryId?: string;
+    projectId?: string;
     status?: RecommendationStatus;
     kind?: RecommendationKind;
   }): Promise<EngineeringRecommendation[]>;

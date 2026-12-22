@@ -1,6 +1,7 @@
 import {
   createControlPlane,
   createInMemoryTaskStore,
+  createPostgresIntelligenceStores,
   createPostgresTaskStore,
 } from '@ai-toolkit/control-plane';
 import { createApiServer } from './server';
@@ -27,11 +28,23 @@ async function main(): Promise<void> {
   // transport(s) when DATABASE_URL + AITK_EVENTS_* are set.
   const outbox = startOutboxFromEnv();
 
+  // Phase 7 intelligence stores: Postgres-backed (migration 0007) when
+  // DATABASE_URL is set, in-memory otherwise.
+  const intelligence = databaseUrl
+    ? createPostgresIntelligenceStores({ connectionString: databaseUrl })
+    : undefined;
+
   const controlPlane = createControlPlane({
     store,
     producer: { service: 'api', identity: `api-${process.pid}` },
     publisher: publication?.publisher,
     repositoryPathFor: publication?.repositoryPathFor,
+    intelligence: intelligence
+      ? {
+          recommendations: intelligence.recommendations,
+          memories: intelligence.memories,
+        }
+      : undefined,
   });
 
   const server = createApiServer({ controlPlane, token });

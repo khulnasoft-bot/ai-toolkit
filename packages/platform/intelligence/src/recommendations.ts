@@ -40,6 +40,8 @@ export function createRecommendationStore(): RecommendationStore {
         r =>
           (filter.repositoryId === undefined ||
             r.repositoryId === filter.repositoryId) &&
+          (filter.projectId === undefined ||
+            r.projectId === filter.projectId) &&
           (filter.status === undefined || r.status === filter.status) &&
           (filter.kind === undefined || r.kind === filter.kind),
       );

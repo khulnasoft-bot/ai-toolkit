@@ -5391,6 +5391,9 @@ importers:
       '@ai-toolkit/platform-domain':
         specifier: workspace:*
         version: link:../../packages/platform/domain
+      '@ai-toolkit/platform-intelligence':
+        specifier: workspace:*
+        version: link:../../packages/platform/intelligence
       pg:
         specifier: ^8.23.1
         version: 8.23.1

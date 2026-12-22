@@ -313,6 +313,154 @@ export function createApiServer(options: ApiServerOptions): Server {
         return send(res, 200, { events });
       }
 
+      // --- Phase 7: engineering intelligence -------------------------
+
+      // GET /v1/recommendations?repositoryId=&projectId=&status=&kind=
+      if (req.method === 'GET' && path === '/v1/recommendations') {
+        const recommendations = await controlPlane.listRecommendations({
+          repositoryId: url.searchParams.get('repositoryId') ?? undefined,
+          projectId: url.searchParams.get('projectId') ?? undefined,
+          status:
+            (url.searchParams.get('status') as
+              | 'open'
+              | 'dismissed'
+              | 'acted'
+              | null) ?? undefined,
+          kind:
+            (url.searchParams.get('kind') as
+              | 'missing-test-coverage'
+              | 'oversized-file'
+              | 'unresolved-internal-import'
+              | 'unused-dependency'
+              | null) ?? undefined,
+        });
+        return send(res, 200, { recommendations });
+      }
+
+      // POST /v1/recommendations — bulk upsert of derived recommendations
+      // (scan pipelines push `deriveRecommendations` output here).
+      if (req.method === 'POST' && path === '/v1/recommendations') {
+        const body = (await readBody(req, maxBody)) as {
+          recommendations?: unknown[];
+        };
+        if (!Array.isArray(body?.recommendations)) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'body must be { recommendations: [...] }',
+          );
+        }
+        const recommendations = await controlPlane.upsertRecommendations(
+          body.recommendations as Parameters<
+            ControlPlane['upsertRecommendations']
+          >[0],
+        );
+        return send(res, 201, { recommendations });
+      }
+
+      const recMatch = path.match(/^\/v1\/recommendations\/([^/]+)\/decision$/);
+      if (req.method === 'POST' && recMatch) {
+        const recommendationId = decodeURIComponent(recMatch[1]);
+        const body = (await readBody(req, maxBody)) as {
+          status?: 'dismissed' | 'acted';
+          decidedBy?: string;
+          reason?: string;
+        };
+        if (
+          (body?.status !== 'dismissed' && body?.status !== 'acted') ||
+          !body.decidedBy
+        ) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'decision requires status "dismissed"|"acted" and decidedBy',
+          );
+        }
+        const recommendation = await controlPlane.decideRecommendation(
+          recommendationId,
+          {
+            status: body.status,
+            decidedBy: body.decidedBy,
+            reason: body.reason,
+          },
+        );
+        if (!recommendation) {
+          return sendError(res, 404, 'not_found', 'recommendation not found');
+        }
+        return send(res, 200, { recommendation });
+      }
+
+      // GET /v1/memories?projectId=&status=
+      if (req.method === 'GET' && path === '/v1/memories') {
+        const projectId = url.searchParams.get('projectId');
+        if (!projectId) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'projectId query parameter is required',
+          );
+        }
+        const memories = await controlPlane.listMemories(projectId, {
+          status:
+            (url.searchParams.get('status') as
+              | 'active'
+              | 'stale'
+              | 'retracted'
+              | null) ?? undefined,
+        });
+        return send(res, 200, { memories });
+      }
+
+      // POST /v1/memories — explicit memory write (never autonomous).
+      if (req.method === 'POST' && path === '/v1/memories') {
+        const body = (await readBody(req, maxBody)) as Parameters<
+          ControlPlane['addMemory']
+        >[0];
+        if (!body?.projectId || !body.content || !body.provenance) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'memory requires projectId, content and provenance',
+          );
+        }
+        const memory = await controlPlane.addMemory(body);
+        return send(res, 201, { memory });
+      }
+
+      const memMatch = path.match(
+        /^\/v1\/memories\/([^/]+)\/(revalidate|retract)$/,
+      );
+      if (req.method === 'POST' && memMatch) {
+        const memoryId = decodeURIComponent(memMatch[1]);
+        const action = memMatch[2];
+        const body = ((await readBody(req, maxBody)) ?? {}) as {
+          revision?: string;
+          reason?: string;
+        };
+        const memory =
+          action === 'revalidate'
+            ? body.revision
+              ? await controlPlane.revalidateMemory(memoryId, body.revision)
+              : undefined
+            : await controlPlane.retractMemory(memoryId, body.reason);
+        if (action === 'revalidate' && !body.revision) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'revalidate requires { revision }',
+          );
+        }
+        if (!memory) {
+          return sendError(res, 404, 'not_found', 'memory not found');
+        }
+        return send(res, 200, { memory });
+      }
+
       // GET /v1/approval-requests?status=pending&taskId=...
       // GET /v1/approval-requests/:id — request + bound candidate summary
       // POST /v1/approval-requests/:id/decision
