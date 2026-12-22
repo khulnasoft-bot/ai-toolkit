@@ -191,6 +191,14 @@ continuous intelligence until their prerequisites are in place.
   marked `cacheable: true` memoize `{status, exitCode}` keyed on the exact
   candidate tree sha + command + tool identity + policy version, scoped per
   `task.projectId`.
+- Developer console (Phase 6): `apps/console` (`@ai-toolkit/console`) is a
+  zero-dependency workbench — serves a single-page UI (tasks, plan, events,
+  pending approvals with bound-candidate detail, project audit feed) and
+  proxies `/v1/*` + `/healthz` to the API so the browser needs no CORS and
+  the token stays server-side. Env: `AITK_CONSOLE_PORT` (default 8080),
+  `AITK_API_URL` (default `http://127.0.0.1:8787`), `AITK_API_TOKEN`.
+  Approval detail comes from `GET /v1/approval-requests/:id` (request +
+  candidate summary); audit feed from `GET /v1/audit?projectId=`.
 - Multi-agent evidence (Phase 4 slice): plan steps get typed
   `PlanStepAgentInput` (objective + truncated `upstream` dependency
   outcomes) from `@ai-toolkit/platform-agent-planner` `role-contracts`.

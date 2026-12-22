@@ -1,0 +1,214 @@
+/**
+ * Single-page console UI (vanilla JS, no build step). Talks to the API
+ * through the console server's /v1 proxy — no CORS, token stays server-side.
+ */
+export const CONSOLE_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Toolkit Console</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+         background: #0d1117; color: #c9d1d9; }
+  header { display: flex; gap: 8px; align-items: center; padding: 10px 16px;
+           background: #161b22; border-bottom: 1px solid #30363d; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  input, button { font: inherit; background: #0d1117; color: #c9d1d9;
+                  border: 1px solid #30363d; border-radius: 6px; padding: 5px 9px; }
+  button { cursor: pointer; background: #238636; border-color: #238636; color: #fff; }
+  button.secondary { background: #21262d; border-color: #30363d; color: #c9d1d9; }
+  button.danger { background: #da3633; border-color: #da3633; }
+  main { display: grid; grid-template-columns: 340px 1fr; gap: 0; min-height: calc(100vh - 49px); }
+  nav { border-right: 1px solid #30363d; overflow-y: auto; }
+  nav h2, section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+                       color: #8b949e; margin: 14px 12px 6px; }
+  .item { padding: 8px 12px; border-bottom: 1px solid #21262d; cursor: pointer; }
+  .item:hover, .item.active { background: #161b22; }
+  .item .id { color: #58a6ff; }
+  .badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px;
+           background: #21262d; border: 1px solid #30363d; margin-left: 6px; }
+  .badge.verified, .badge.completed, .badge.approved { color: #3fb950; border-color: #238636; }
+  .badge.failed, .badge.rejected { color: #f85149; border-color: #da3633; }
+  .badge.pending, .badge.running, .badge.needs_changes { color: #d29922; border-color: #9e6a03; }
+  section { padding: 16px 20px; overflow-y: auto; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+          padding: 14px 16px; margin-bottom: 14px; }
+  .kv { display: grid; grid-template-columns: 160px 1fr; gap: 4px 12px; font-size: 13px; }
+  .kv dt { color: #8b949e; } .kv dd { margin: 0; word-break: break-all; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #21262d; }
+  th { color: #8b949e; font-weight: 600; }
+  .paths span { display: inline-block; background: #21262d; border-radius: 4px;
+                padding: 1px 6px; margin: 2px 4px 2px 0; font-size: 12px; }
+  .muted { color: #8b949e; }
+  .err { color: #f85149; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AI Toolkit Console</h1>
+  <input id="project" placeholder="project id" size="18">
+  <button id="load">Load</button>
+  <span class="muted" id="status"></span>
+</header>
+<main>
+  <nav>
+    <h2>Tasks</h2><div id="tasks"></div>
+    <h2>Pending approvals</h2><div id="approvals"></div>
+    <h2>Audit</h2><div id="audit"></div>
+  </nav>
+  <section id="detail"><p class="muted">Select a task or approval request.</p></section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c =>
+  ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const short = s => s && s.length > 14 ? s.slice(0, 8) + '…' + s.slice(-4) : (s ?? '');
+let projectId = localStorage.getItem('aitk.project') || '';
+let selectedTask = null;
+let pollTimer = null;
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error?.message || res.statusText);
+  return data;
+}
+
+function badge(status) {
+  return '<span class="badge ' + esc(status) + '">' + esc(status) + '</span>';
+}
+
+async function loadTasks() {
+  if (!projectId) return;
+  const { tasks } = await api('/v1/tasks?projectId=' + encodeURIComponent(projectId));
+  $('#tasks').innerHTML = tasks.map(t =>
+    '<div class="item" data-task="' + esc(t.taskId) + '">' +
+    '<span class="id">' + esc(short(t.taskId)) + '</span>' + badge(t.status) +
+    '<div class="muted">' + esc((t.objective || '').slice(0, 60)) + '</div></div>').join('');
+  document.querySelectorAll('#tasks .item').forEach(el =>
+    el.onclick = () => selectTask(el.dataset.task));
+}
+
+async function loadApprovals() {
+  const { requests } = await api('/v1/approval-requests?status=pending');
+  $('#approvals').innerHTML = requests.length ? requests.map(r =>
+    '<div class="item" data-req="' + esc(r.requestId) + '">' +
+    '<span class="id">' + esc(short(r.requestId)) + '</span>' + badge(r.status) +
+    '<div class="muted">' + esc(r.action) + ' · ' + esc(short(r.candidateTreeSha)) + '</div></div>').join('')
+    : '<div class="item muted">none pending</div>';
+  document.querySelectorAll('#approvals .item[data-req]').forEach(el =>
+    el.onclick = () => selectRequest(el.dataset.req));
+}
+
+async function loadAudit() {
+  if (!projectId) return;
+  const { events } = await api('/v1/audit?projectId=' + encodeURIComponent(projectId) + '&limit=50');
+  $('#audit').innerHTML = events.slice().reverse().map(e =>
+    '<div class="item"><span class="muted">' + esc(e.occurredAt.slice(11, 19)) + '</span> ' +
+    '<span class="id">' + esc(e.eventType) + '</span> ' +
+    '<div class="muted">' + esc(short(e.aggregateId)) + '</div></div>').join('');
+}
+
+async function selectTask(taskId) {
+  selectedTask = taskId;
+  document.querySelectorAll('#tasks .item').forEach(el =>
+    el.classList.toggle('active', el.dataset.task === taskId));
+  const d = $('#detail');
+  d.innerHTML = '<p class="muted">loading…</p>';
+  try {
+    const [{ task, events }, planRes, artRes] = await Promise.all([
+      api('/v1/tasks/' + encodeURIComponent(taskId)),
+      api('/v1/tasks/' + encodeURIComponent(taskId) + '/plan').catch(() => null),
+      api('/v1/tasks/' + encodeURIComponent(taskId) + '/artifacts').catch(() => null),
+    ]);
+    const steps = planRes?.plan?.steps?.map(s =>
+      '<tr><td>' + esc(s.stepId) + '</td><td>' + esc(s.role) + '</td><td>' + esc(s.kind) + '</td></tr>').join('') || '';
+    d.innerHTML =
+      '<div class="card"><dl class="kv">' +
+      '<dt>task</dt><dd>' + esc(task.taskId) + '</dd>' +
+      '<dt>status</dt><dd>' + badge(task.status) + '</dd>' +
+      '<dt>objective</dt><dd>' + esc(task.objective) + '</dd>' +
+      '<dt>repo</dt><dd>' + esc(task.repository.repositoryId) + ' @ ' + esc(short(task.repository.baseSha)) + '</dd>' +
+      '</dl></div>' +
+      (steps ? '<div class="card"><h2>Plan</h2><table><tr><th>step</th><th>role</th><th>kind</th></tr>' + steps + '</table></div>' : '') +
+      '<div class="card"><h2>Events</h2><table>' +
+      events.map(e => '<tr><td class="muted">' + esc(e.occurredAt.slice(11, 19)) + '</td><td>' + esc(e.eventType) + '</td></tr>').join('') +
+      '</table></div>';
+  } catch (e) {
+    d.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+  }
+}
+
+async function selectRequest(requestId) {
+  const d = $('#detail');
+  d.innerHTML = '<p class="muted">loading…</p>';
+  try {
+    const { request, candidate } = await api('/v1/approval-requests/' + encodeURIComponent(requestId));
+    const checks = (candidate.checks || []).map(c =>
+      '<tr><td>' + esc(c.id) + '</td><td>' + badge(c.status) + '</td><td>' + esc(c.tool) + ' ' + esc(c.toolVersion) + '</td></tr>').join('');
+    d.innerHTML =
+      '<div class="card"><dl class="kv">' +
+      '<dt>action</dt><dd>' + esc(candidate.action) + '</dd>' +
+      '<dt>status</dt><dd>' + badge(request.status) + '</dd>' +
+      '<dt>repository</dt><dd>' + esc(candidate.repositoryId) + '</dd>' +
+      '<dt>base → target</dt><dd>' + esc(short(candidate.baseSha)) + ' → ' + esc(candidate.targetBranch) + '</dd>' +
+      '<dt>candidate tree</dt><dd>' + esc(candidate.candidateTreeSha) + '</dd>' +
+      '<dt>verification</dt><dd>' + badge(candidate.verificationStatus || 'unknown') + ' ' + esc(candidate.verifiedAt || '') + '</dd>' +
+      '</dl>' +
+      '<h2>Changed paths</h2><div class="paths">' +
+      (candidate.changedPaths || []).map(p => '<span>' + esc(p) + '</span>').join('') + '</div>' +
+      (checks ? '<h2>Checks</h2><table><tr><th>check</th><th>status</th><th>tool</th></tr>' + checks + '</table>' : '') +
+      '<div class="row" style="margin-top:14px">' +
+      '<button id="approve">Approve</button>' +
+      '<button id="reject" class="danger">Reject</button>' +
+      '<span class="muted" id="decide-status"></span></div></div>';
+    $('#approve').onclick = () => decide(requestId, 'approved');
+    $('#reject').onclick = () => decide(requestId, 'rejected');
+  } catch (e) {
+    d.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+  }
+}
+
+async function decide(requestId, decision) {
+  const who = prompt('Decide as (principal):', 'console-user');
+  if (!who) return;
+  const reason = decision === 'rejected' ? prompt('Reason:', '') : undefined;
+  try {
+    await api('/v1/approval-requests/' + encodeURIComponent(requestId) + '/decision', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ decision, decidedBy: who, reason: reason || undefined }),
+    });
+    $('#decide-status').textContent = decision + ' — reload pending list';
+    await loadApprovals();
+  } catch (e) {
+    $('#decide-status').innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+  }
+}
+
+async function refresh() {
+  $('#status').textContent = '';
+  try {
+    await Promise.all([loadTasks(), loadApprovals(), loadAudit()]);
+    if (selectedTask) await selectTask(selectedTask);
+  } catch (e) {
+    $('#status').innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+  }
+}
+
+$('#load').onclick = () => {
+  projectId = $('#project').value.trim();
+  localStorage.setItem('aitk.project', projectId);
+  refresh();
+};
+$('#project').value = projectId;
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>`;
