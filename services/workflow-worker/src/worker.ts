@@ -3,6 +3,7 @@ import {
   ID_PREFIXES,
   isTerminalTaskStatus,
   type AgentOutcome,
+  type EventEnvelope,
   type TaskSpec,
   type TaskStatus,
 } from '@ai-toolkit/platform-contracts';
@@ -171,7 +172,64 @@ export interface WorkerDeps {
   /** Consecutive repair cycles allowed to produce an identical candidate
    *  tree before the task fails as no-progress (default 1). */
   maxNoProgressRepairs?: number;
+  /** Deterministic crash-injection hook (tests/dev only). Invoked at fixed
+   *  points during task execution; implementations may throw, kill the
+   *  process, or record the point. Never set in production paths. */
+  crashHook?: (
+    point: WorkerCrashPoint,
+    detail?: Record<string, unknown>,
+  ) => void;
   now?: () => Date;
+}
+
+/** Points where `WorkerDeps.crashHook` may fire during `runTask`. */
+export type WorkerCrashPoint =
+  | 'before_agent_run'
+  | 'after_agent_run'
+  | 'before_verify'
+  | 'model_call'
+  | 'tool_request'
+  | 'tool_result'
+  | 'budget_exceeded'
+  | 'cancelled';
+
+/** Repair-loop counters persisted inside transition event payloads so a
+ *  resumed task restores the exact bounded-repair state (OPEN-ISSUES #1). */
+interface RepairSnapshot {
+  cycle: number;
+  noProgressStreak: number;
+  lastCandidateTreeSha?: string;
+}
+
+function repairSnapshotOf(payload: unknown): RepairSnapshot | undefined {
+  const repair = (payload as { repair?: RepairSnapshot } | undefined)?.repair;
+  if (
+    repair &&
+    typeof repair === 'object' &&
+    typeof repair.cycle === 'number' &&
+    typeof repair.noProgressStreak === 'number'
+  ) {
+    return {
+      cycle: repair.cycle,
+      noProgressStreak: repair.noProgressStreak,
+      lastCandidateTreeSha:
+        typeof repair.lastCandidateTreeSha === 'string'
+          ? repair.lastCandidateTreeSha
+          : undefined,
+    };
+  }
+  return undefined;
+}
+
+/** Newest persisted repair snapshot in the task's event log, if any. */
+function latestRepairState(
+  events: EventEnvelope[],
+): RepairSnapshot | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const repair = repairSnapshotOf(events[i].payload);
+    if (repair) return repair;
+  }
+  return undefined;
 }
 
 export interface TaskRunResult {
@@ -223,6 +281,15 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         },
         { role: 'user', content: JSON.stringify(assignment.input) },
       ],
+      onEvent: event => {
+        // Forward agent-runtime lifecycle events to the crash-injection
+        // hook so tests can kill the worker deterministically mid-run
+        // (e.g. on the first `model_call`, before any tool executes).
+        deps.crashHook?.(event.type, {
+          taskId: 'assignment' in event ? event.assignment.taskId : undefined,
+          stepId: 'assignment' in event ? event.assignment.stepId : undefined,
+        });
+      },
     });
   }
 
@@ -276,6 +343,19 @@ export function createWorkflowWorker(deps: WorkerDeps) {
       artifactIds: [],
     };
 
+    // Restore the bounded-repair counters from the task's persisted event
+    // log so a resumed task cannot exceed maxRepairCycles / maxNoProgressRepairs
+    // (OPEN-ISSUES #1 residual). Fresh tasks have no repair payloads → zeros.
+    const restoredRepair = latestRepairState(stored.events);
+    let repairCycle = restoredRepair?.cycle ?? 0;
+    let noProgressStreak = restoredRepair?.noProgressStreak ?? 0;
+    let previousTreeSha = restoredRepair?.lastCandidateTreeSha;
+    const repairSnapshot = (): RepairSnapshot => ({
+      cycle: repairCycle,
+      noProgressStreak,
+      lastCandidateTreeSha: previousTreeSha,
+    });
+
     const transition = async (
       to: Parameters<ControlPlane['transition']>[1],
       payload?: Record<string, unknown>,
@@ -297,6 +377,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
       if (entryStatus === 'needs_changes') {
         await transition('planning', {
           reason: 'resumed after verification requested changes',
+          repair: repairSnapshot(),
         });
         phase = PHASE_ORDER.planning!;
       }
@@ -399,7 +480,16 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           contextArtifactIds: [],
           modelRef,
         };
+        deps.crashHook?.('before_agent_run', {
+          taskId: task.taskId,
+          stepId: step.stepId,
+        });
         const outcome = await runtime.run(assignment, ctx.signal);
+        deps.crashHook?.('after_agent_run', {
+          taskId: task.taskId,
+          stepId: step.stepId,
+          status: outcome.status,
+        });
         if (ctx.memoKey && deps.agentRunMemo) {
           await deps.agentRunMemo.recordCompleted(ctx.memoKey, outcome, {
             role: step.role,
@@ -559,6 +649,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         });
         // Fencing: results are only applied by the current lease holder.
         await leases.assertCurrent(lease);
+        deps.crashHook?.('before_verify', { taskId: task.taskId });
         const manifest = await deps.verification.verify({
           task,
           workspace,
@@ -623,9 +714,6 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         (await deps.controlPlane.getPlan(taskId)) ??
         (skipExecution ? undefined : await planner.plan(task));
       result.planId = plan?.planId;
-      let repairCycle = 0;
-      let previousTreeSha: string | undefined;
-      let noProgressStreak = 0;
 
       while (true) {
         if (taskDeadlineExceeded()) {
@@ -636,6 +724,9 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         await advance('running', {
           planId: plan?.planId,
           repairCycle,
+          noProgressStreak,
+          lastCandidateTreeSha: previousTreeSha,
+          repair: repairSnapshot(),
           workspaceBackend: workspace?.backend,
         });
         const exec = skipExecution
@@ -668,6 +759,15 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           result.status = 'verified';
           return result;
         }
+        // A repair follows only for `needs_changes` within both bounds.
+        // Count it *before* recording the verdict so the persisted repair
+        // snapshot already reflects the cycle about to run — a crash between
+        // this transition and `planning` then restores the exact count.
+        const willRepair =
+          verdict === 'needs_changes' &&
+          repairCycle < maxRepairs &&
+          noProgressStreak <= maxNoProgress;
+        if (willRepair) repairCycle++;
         await transition(verdict === 'integrity_failure' ? 'failed' : verdict, {
           manifestId,
           reason:
@@ -678,33 +778,31 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           candidateTreeSha,
           previousCandidateTreeSha: priorTreeSha,
           noProgressStreak,
+          repair: repairSnapshot(),
         });
         result.status = verdict;
         if (
           verdict === 'failed' ||
           verdict === 'integrity_failure' ||
-          repairCycle >= maxRepairs ||
-          noProgressStreak > maxNoProgress
+          !willRepair
         ) {
-          if (
-            verdict !== 'failed' &&
-            verdict !== 'integrity_failure' &&
-            noProgressStreak > maxNoProgress
-          ) {
+          if (verdict === 'needs_changes' && noProgressStreak > maxNoProgress) {
             await transition('failed', {
               reason: `no progress: ${noProgressStreak} consecutive repairs produced identical candidate ${candidateTreeSha}`,
               repairCycle,
+              repair: repairSnapshot(),
             });
             result.status = 'failed';
           }
           return result;
         }
         // needs_changes → bounded repair cycle.
-        repairCycle++;
         await transition('planning', {
           repairCycle,
           candidateTreeSha,
           previousCandidateTreeSha: priorTreeSha,
+          noProgressStreak,
+          repair: repairSnapshot(),
           reason: 'verification requested changes',
         });
         phase = PHASE_ORDER.planning!;

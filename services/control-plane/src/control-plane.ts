@@ -184,6 +184,7 @@ const STATUS_EVENT: Partial<Record<TaskStatus, DomainEventType>> = {
   validating: 'task.validated',
   planning: 'task.planned',
   running: 'task.started',
+  needs_changes: 'task.changes_requested',
   cancelled: 'task.cancelled',
   failed: 'task.failed',
 };

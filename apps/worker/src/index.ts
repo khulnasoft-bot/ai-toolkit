@@ -13,6 +13,9 @@ import { createWorkerFromEnv } from './compose';
  *   unset → deterministic fake model
  * - `AITK_REPOSITORY_PATHS`/`AITK_REPOSITORY_ROOT` — local repo checkouts
  * - `AITK_WORKER_POLL_MS`, `AITK_WORKER_CONCURRENCY`, `AITK_WORKER_ID`
+ * - `AITK_CRASH_AT` — test-only: SIGKILL the worker at a named execution
+ *   point (`model_call`, `tool_request`, `before_agent_run`,
+ *   `after_agent_run`, `before_verify`, ...) to exercise crash-resume
  */
 async function main(): Promise<void> {
   const composition = await createWorkerFromEnv();

@@ -216,6 +216,21 @@ export async function createWorkerFromEnv(
   const verification = await createVerificationFromEnv(env);
   const repositoryPathFor = repositoryPathForFromEnv(env);
 
+  // Test-only crash injection (OPEN-ISSUES #4): AITK_CRASH_AT names a
+  // deterministic execution point; the worker SIGKILLs itself on first hit
+  // so crash-resume behavior can be exercised against a real process.
+  const crashAt = env.AITK_CRASH_AT;
+  const crashHook = crashAt
+    ? (point: string) => {
+        if (point === crashAt) {
+          console.error(
+            `[worker] AITK_CRASH_AT=${crashAt} reached — simulating crash`,
+          );
+          process.kill(process.pid, 'SIGKILL');
+        }
+      }
+    : undefined;
+
   // Model-driven planner is opt-in: AITK_MODEL_PLANNER=1 uses the primary
   // model with the heuristic planner as fallback.
   const planner =
@@ -251,6 +266,7 @@ export async function createWorkerFromEnv(
       repositoryPathFor,
       verification,
       leases,
+      crashHook,
     };
   } else {
     const leases = createLeaseManager();
@@ -263,6 +279,7 @@ export async function createWorkerFromEnv(
       repositoryPathFor,
       verification,
       leases,
+      crashHook,
     };
   }
 
