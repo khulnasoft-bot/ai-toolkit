@@ -23,7 +23,13 @@ import {
   ValidationError,
 } from '@ai-toolkit/platform-domain';
 import {
+  AGENT_REVIEW_ARTIFACT_KIND,
+  AGENT_RUNS_ARTIFACT_KIND,
+  REVIEWER_ROLES,
+  WRITER_STEP_KINDS,
   createHeuristicPlanner,
+  type AgentReviewRecord,
+  type AgentRunsRecord,
   type PlanGraph,
   type TaskPlanner,
 } from '@ai-toolkit/platform-agent-planner';
@@ -401,6 +407,119 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
     });
   }
 
+  function parseReviewRecord(
+    artifact: TaskArtifact,
+  ): AgentReviewRecord | undefined {
+    if (!artifact.content) return undefined;
+    try {
+      const parsed = JSON.parse(artifact.content) as AgentReviewRecord;
+      if (
+        typeof parsed.stepId !== 'string' ||
+        typeof parsed.role !== 'string' ||
+        typeof parsed.disposition?.verdict !== 'string'
+      ) {
+        return undefined;
+      }
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function parseRunsRecord(
+    artifact: TaskArtifact,
+  ): AgentRunsRecord | undefined {
+    if (!artifact.content) return undefined;
+    try {
+      const parsed = JSON.parse(artifact.content) as AgentRunsRecord;
+      if (!Array.isArray(parsed.runs)) return undefined;
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Independent-review gate (roadmap Phase 4): when the task's plan
+   * contained review steps, publication requires review evidence artifacts
+   * bound to the *exact* candidate tree — at least one approving
+   * disposition from a reviewer role, no `request_changes`, and no
+   * self-review (a review run that also performed writer-kind work).
+   * Evidence for any other candidate is ignored; missing evidence fails
+   * closed.
+   */
+  async function assertIndependentReviewEvidence(
+    taskId: string,
+    manifest: VerificationManifest,
+  ): Promise<void> {
+    const candidateTreeSha = manifest.repository.candidateTreeSha;
+    const artifacts = await store.listArtifacts(taskId);
+    const reviews = artifacts
+      .filter(
+        a =>
+          a.kind === AGENT_REVIEW_ARTIFACT_KIND &&
+          a.metadata?.candidateTreeSha === candidateTreeSha,
+      )
+      .map(parseReviewRecord)
+      .filter((r): r is AgentReviewRecord => r !== undefined);
+    const runsArtifact = [...artifacts]
+      .reverse()
+      .find(
+        a =>
+          a.kind === AGENT_RUNS_ARTIFACT_KIND &&
+          a.metadata?.candidateTreeSha === candidateTreeSha,
+      );
+    const runs = runsArtifact ? parseRunsRecord(runsArtifact) : undefined;
+
+    if (reviews.length === 0) {
+      throw new IndependentReviewError(
+        taskId,
+        'plan includes review steps but no review evidence is bound to this candidate',
+      );
+    }
+    if (reviews.some(r => r.disposition.verdict === 'request_changes')) {
+      throw new IndependentReviewError(
+        taskId,
+        'an independent reviewer requested changes on this candidate',
+      );
+    }
+    const approving = reviews.filter(
+      r => r.disposition.verdict === 'approve' && REVIEWER_ROLES.has(r.role),
+    );
+    if (approving.length === 0) {
+      throw new IndependentReviewError(
+        taskId,
+        'no approving disposition from a reviewer role for this candidate',
+      );
+    }
+    // Self-review guard: writer-kind steps and their agent runs must not
+    // overlap with the approving review's step or agent run.
+    const writerStepIds = new Set(
+      (runs?.runs ?? [])
+        .filter(r => WRITER_STEP_KINDS.has(r.kind))
+        .map(r => r.stepId),
+    );
+    const writerRunIds = new Set(
+      (runs?.runs ?? [])
+        .filter(r => WRITER_STEP_KINDS.has(r.kind) && r.agentRunId)
+        .map(r => r.agentRunId as string),
+    );
+    for (const review of approving) {
+      if (writerStepIds.has(review.stepId)) {
+        throw new IndependentReviewError(
+          taskId,
+          `review step ${review.stepId} also performed writer-kind work`,
+        );
+      }
+      if (review.agentRunId && writerRunIds.has(review.agentRunId)) {
+        throw new IndependentReviewError(
+          taskId,
+          `review agent run ${review.agentRunId} also performed writer-kind work`,
+        );
+      }
+    }
+  }
+
   const controlPlane: ControlPlane = {
     async submitTask(request) {
       const task = createTask(request);
@@ -731,6 +850,14 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
         );
       }
 
+      // Independent review evidence (Phase 4): plans with review steps may
+      // only publish a candidate carrying approving review artifacts bound
+      // to this exact tree — agent self-report is not review evidence.
+      const taskPlan = await store.getPlan(taskId);
+      if (taskPlan?.steps.some(s => s.kind === 'review')) {
+        await assertIndependentReviewEvidence(taskId, manifest);
+      }
+
       // verified → awaiting_publication_authorization before invoking the
       // publisher so the task records that publication was requested.
       let current = stored;
@@ -823,6 +950,15 @@ export class ApprovalStateError extends Error {
         (detail ? `: ${detail}` : ''),
     );
     this.name = 'ApprovalStateError';
+  }
+}
+
+/** Publish blocked because independent-review evidence is missing,
+ *  non-approving, stale, or self-issued for the candidate. */
+export class IndependentReviewError extends Error {
+  constructor(taskId: string, detail: string) {
+    super(`Cannot publish task ${taskId}: ${detail}`);
+    this.name = 'IndependentReviewError';
   }
 }
 

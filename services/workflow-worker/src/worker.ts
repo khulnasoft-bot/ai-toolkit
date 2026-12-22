@@ -8,6 +8,15 @@ import {
   type TaskStatus,
 } from '@ai-toolkit/platform-contracts';
 import {
+  AGENT_REVIEW_ARTIFACT_KIND,
+  AGENT_RUNS_ARTIFACT_KIND,
+  buildStepInput,
+  parseReviewDisposition,
+  type AgentReviewRecord,
+  type AgentRunsRecord,
+  type AgentRunRecord,
+  type PlanStepAgentInput,
+  type UpstreamStepResult,
   createHeuristicPlanner,
   type PlanGraph,
   type PlanStep,
@@ -421,6 +430,34 @@ export function createWorkflowWorker(deps: WorkerDeps) {
       const taskDeadlineExceeded = () =>
         taskDeadlineMs !== undefined && now().getTime() > taskDeadlineMs;
 
+      // Completed step outcomes keyed by stepId — feeds typed `upstream`
+      // inputs for downstream steps and the agent-runs/review evidence
+      // artifacts. Cleared on every plan execution (each repair cycle).
+      const completedSteps = new Map<
+        string,
+        { step: PlanStep; agentRunId?: string; outcome: AgentOutcome<unknown> }
+      >();
+
+      /** Upstream dependency outcomes for a step's typed agent input. */
+      const upstreamFor = (step: PlanStep): UpstreamStepResult[] =>
+        step.dependsOn.flatMap(dep => {
+          const done = completedSteps.get(dep);
+          if (!done) return [];
+          const out = done.outcome;
+          return [
+            {
+              stepId: dep,
+              kind: done.step.kind,
+              role: done.step.role,
+              status: out.status,
+              output:
+                out.status === 'completed' && typeof out.output === 'string'
+                  ? out.output
+                  : undefined,
+            },
+          ];
+        });
+
       /** Runs one agent assignment for a plan step. When `memoKey` is set
        *  and an AgentRunMemo store is configured, a previously completed
        *  outcome is replayed instead of re-calling the model. */
@@ -435,10 +472,9 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         if (ctx.memoKey && deps.agentRunMemo) {
           const memoized = await deps.agentRunMemo.findCompleted(ctx.memoKey);
           if (memoized !== undefined) {
-            result.agentOutcomes.push({
-              stepId: step.stepId,
-              outcome: memoized as AgentOutcome<unknown>,
-            });
+            const outcome = memoized as AgentOutcome<unknown>;
+            completedSteps.set(step.stepId, { step, outcome });
+            result.agentOutcomes.push({ stepId: step.stepId, outcome });
             return;
           }
         }
@@ -448,19 +484,20 @@ export function createWorkflowWorker(deps: WorkerDeps) {
             ? Math.min(stepDeadline.getTime(), taskDeadlineMs)
             : stepDeadline.getTime(),
         ).toISOString();
-        const assignment: RoutedAssignment<unknown> = {
+        const input: PlanStepAgentInput = buildStepInput(
+          task,
+          step,
+          upstreamFor(step),
+          { leaseId: lease.leaseId, fencingToken: lease.fencingToken },
+        );
+        const assignment: RoutedAssignment<PlanStepAgentInput> = {
           taskId: task.taskId,
           taskRunId: createId('run'),
           stepId: step.stepId,
           agentRunId: createId('agent'),
           role: step.role,
           assignmentVersion: 1,
-          input: {
-            objective: step.instructions,
-            planStep: step.stepId,
-            role: step.role,
-            lease: { leaseId: lease.leaseId, fencingToken: lease.fencingToken },
-          },
+          input,
           repository: workspace
             ? {
                 repositoryId: task.repository.repositoryId,
@@ -496,6 +533,11 @@ export function createWorkflowWorker(deps: WorkerDeps) {
             modelRef,
           });
         }
+        completedSteps.set(step.stepId, {
+          step,
+          agentRunId: assignment.agentRunId,
+          outcome,
+        });
         result.agentOutcomes.push({ stepId: step.stepId, outcome });
         if (outcome.status === 'cancelled') throw new Error('cancelled');
         if (outcome.status === 'failed' || outcome.status === 'blocked') {
@@ -576,6 +618,102 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         }
       };
 
+      /** Replays completed step outcomes from the agent-run memo store.
+       *  Used on resume-at-`verifying` where this process never ran the
+       *  plan, so review evidence can still be recorded for the candidate. */
+      const replayPlanOutcomes = async (
+        planGraph: PlanGraph,
+      ): Promise<Array<{ stepId: string; outcome: AgentOutcome<unknown> }>> => {
+        if (!deps.agentRunMemo) return [];
+        const levels = groupPlanLevels(planGraph);
+        const levelOf = new Map(
+          levels.flatMap((lvl, i) => lvl.map(s => [s.stepId, i] as const)),
+        );
+        const out: Array<{ stepId: string; outcome: AgentOutcome<unknown> }> =
+          [];
+        for (const step of planGraph.steps) {
+          const levelIndex = levelOf.get(step.stepId);
+          if (levelIndex === undefined) continue;
+          const memoized = await deps.agentRunMemo.findCompleted(
+            `${taskId}:${planGraph.planId}:level_${levelIndex}:${step.stepId}`,
+          );
+          if (memoized !== undefined) {
+            out.push({
+              stepId: step.stepId,
+              outcome: memoized as AgentOutcome<unknown>,
+            });
+          }
+        }
+        return out;
+      };
+
+      /** Records multi-agent execution evidence bound to the exact
+       *  candidate: an `agent-runs` summary plus one `agent-review`
+       *  artifact per review step with its parsed disposition. The publish
+       *  gate requires approving review evidence for this tree sha. */
+      const recordAgentEvidence = async (
+        planGraph: PlanGraph,
+        candidateTreeSha: string,
+        manifestId: string,
+      ): Promise<void> => {
+        let outcomes = result.agentOutcomes;
+        if (outcomes.length === 0) {
+          outcomes = await replayPlanOutcomes(planGraph);
+        }
+        if (outcomes.length === 0) return;
+        const stepById = new Map(planGraph.steps.map(s => [s.stepId, s]));
+        const runs: AgentRunRecord[] = [];
+        for (const o of outcomes) {
+          const step = stepById.get(o.stepId);
+          if (!step) continue;
+          const done = completedSteps.get(o.stepId);
+          runs.push({
+            stepId: step.stepId,
+            kind: step.kind,
+            role: step.role,
+            agentRunId: done?.agentRunId,
+            status: o.outcome.status,
+          });
+          if (step.kind !== 'review') continue;
+          const raw =
+            o.outcome.status === 'completed' &&
+            typeof o.outcome.output === 'string'
+              ? o.outcome.output
+              : '';
+          const disposition = parseReviewDisposition(raw) ?? {
+            verdict: 'unparseable' as const,
+            summary: raw.slice(0, 2000),
+          };
+          const review: AgentReviewRecord = {
+            stepId: step.stepId,
+            role: step.role,
+            agentRunId: done?.agentRunId,
+            disposition,
+            recordedAt: now().toISOString(),
+          };
+          await deps.controlPlane.recordArtifact(task.taskId, {
+            kind: AGENT_REVIEW_ARTIFACT_KIND,
+            content: JSON.stringify(review),
+            metadata: {
+              candidateTreeSha,
+              manifestId,
+              stepId: step.stepId,
+              role: step.role,
+            },
+          });
+        }
+        const record: AgentRunsRecord = {
+          planId: planGraph.planId,
+          repairCycle,
+          runs,
+        };
+        await deps.controlPlane.recordArtifact(task.taskId, {
+          kind: AGENT_RUNS_ARTIFACT_KIND,
+          content: JSON.stringify(record),
+          metadata: { candidateTreeSha, manifestId },
+        });
+      };
+
       /** Executes a plan through the workflow engine; resolves to a verdict. */
       const executePlan = async (
         plan: PlanGraph,
@@ -583,6 +721,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         verdict: 'completed' | 'failed' | 'cancelled';
         error?: string;
       }> => {
+        completedSteps.clear();
         if (deps.durableEngine) return executePlanDurable(plan);
         const levels = groupPlanLevels(plan);
         const def: WorkflowDefinitionImpl<PlanGraph, PlanGraph> = {
@@ -683,6 +822,15 @@ export function createWorkflowWorker(deps: WorkerDeps) {
             verificationStatus: manifest.verification.status,
           },
         });
+        // Multi-agent evidence bound to this exact candidate — the publish
+        // gate requires approving review artifacts for the same tree sha.
+        if (plan) {
+          await recordAgentEvidence(
+            plan,
+            identity.treeSha,
+            manifest.manifestId,
+          );
+        }
         const integrityFailed = manifest.checks.some(
           c =>
             (c.id === 'candidate-integrity' || c.id === 'allowed-paths') &&

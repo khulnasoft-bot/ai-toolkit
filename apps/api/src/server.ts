@@ -10,6 +10,7 @@ import {
   ApprovalRequestStateError,
   ApprovalRequiredError,
   ApprovalStateError,
+  IndependentReviewError,
   PlanCreationConflictError,
   PublicationStateError,
   PublicationUnavailableError,
@@ -351,6 +352,7 @@ export function createApiServer(options: ApiServerOptions): Server {
         error instanceof ApprovalStateError ||
         error instanceof ApprovalRequestStateError ||
         error instanceof ApprovalRequiredError ||
+        error instanceof IndependentReviewError ||
         error instanceof VerifiedCandidateNotFoundError
       ) {
         return sendError(res, 409, 'conflict', error.message);

@@ -178,6 +178,15 @@ continuous intelligence until their prerequisites are in place.
   intermediate states (`validating`…`needs_changes`); `runTask` resumes from
   the task's current phase and reuses surviving workspaces
   (`WorkspaceSpec.reuseExisting`).
+- Multi-agent evidence (Phase 4 slice): plan steps get typed
+  `PlanStepAgentInput` (objective + truncated `upstream` dependency
+  outcomes) from `@ai-toolkit/platform-agent-planner` `role-contracts`.
+  `parallelSafe` is restricted to read-only roles in `validatePlan` and
+  clamped in `normalizeModelPlan`. After verification the worker records
+  `agent-runs` + `agent-review` artifacts bound to `candidateTreeSha`;
+  `controlPlane.publish` rejects plans containing review steps unless an
+  approving `ReviewDisposition` from a reviewer role exists for that exact
+  candidate (`IndependentReviewError` → HTTP 409).
 - Known platform gaps are tracked in `architecture/OPEN-ISSUES.md` (crash-resume
   of intermediate task states, live eval baseline, MinIO verification, C10
   process-crash test, general outbox). GitHub issues are disabled on the

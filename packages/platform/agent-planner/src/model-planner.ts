@@ -15,6 +15,7 @@ import type {
   TaskPlanner,
 } from './types';
 import { validatePlan } from './validate';
+import { READ_ONLY_ROLES } from './role-contracts';
 
 const STEP_KINDS: readonly PlanStepKind[] = [
   'inspect',
@@ -35,15 +36,6 @@ const AGENT_ROLES: readonly AgentRole[] = [
   'documentation-agent',
   'orchestrator',
 ];
-
-/** Roles whose steps only read — safe to run concurrently with siblings. */
-const READ_ONLY_ROLES: ReadonlySet<AgentRole> = new Set([
-  'repository-analyst',
-  'architect-planner',
-  'security-reviewer',
-  'independent-reviewer',
-  'documentation-agent',
-]);
 
 /** Capability universe model-generated steps may request (fail-safe: the
  *  planner intersects requests with this set, never expanding privileges). */
@@ -179,10 +171,10 @@ function normalizeStep(
       allowed.has(c),
     ),
     dependsOn: asStringArray(s.dependsOn),
+    // Conflict control: only read-only roles may ever be parallelSafe —
+    // model output cannot widen concurrency for workspace-writing steps.
     parallelSafe:
-      typeof s.parallelSafe === 'boolean'
-        ? s.parallelSafe
-        : READ_ONLY_ROLES.has(role as AgentRole),
+      READ_ONLY_ROLES.has(role as AgentRole) && s.parallelSafe !== false,
   };
 }
 
