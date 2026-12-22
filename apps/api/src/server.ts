@@ -31,7 +31,9 @@ import {
   isTerminalTaskStatus,
   type EventEnvelope,
   type SubmitTaskRequest,
+  type VerificationManifest,
 } from '@ai-toolkit/platform-contracts';
+import type { ApprovalRequest } from '@ai-toolkit/platform-contracts';
 
 export interface ApiServerOptions {
   controlPlane: ControlPlane;
@@ -93,6 +95,85 @@ function isAuthorized(
 
 const SSE_POLL_MS = 500;
 const SSE_HEARTBEAT_MS = 15_000;
+
+/**
+ * Candidate summary bound to an approval request — everything an approval UI
+ * must display before a human authorizes publication: the exact action, the
+ * verified candidate identity, changed paths, and per-check outcomes.
+ */
+interface ApprovalCandidateSummary {
+  action: string;
+  manifestId?: string;
+  repositoryId?: string;
+  baseSha?: string;
+  targetBranch?: string;
+  candidateTreeSha?: string;
+  verificationStatus?: string;
+  verifiedAt?: string;
+  changedPaths?: string[];
+  checks?: Array<{
+    id: string;
+    status: string;
+    tool: string;
+    toolVersion: string;
+    exitCode?: number;
+  }>;
+}
+
+async function approvalCandidateSummary(
+  controlPlane: ControlPlane,
+  request: ApprovalRequest,
+): Promise<ApprovalCandidateSummary> {
+  const summary: ApprovalCandidateSummary = {
+    action: request.action,
+    manifestId: request.manifestId,
+    repositoryId: request.repositoryId,
+    baseSha: request.baseSha,
+    targetBranch: request.targetBranch,
+    candidateTreeSha: request.candidateTreeSha,
+  };
+  try {
+    const artifacts = await controlPlane.listArtifacts(request.taskId);
+    const artifact = artifacts.find(a => {
+      if (a.kind !== 'verification-manifest' || !a.content) return false;
+      if (request.manifestId && a.metadata?.manifestId === request.manifestId) {
+        return true;
+      }
+      try {
+        const m = JSON.parse(a.content) as VerificationManifest;
+        return (
+          request.manifestId === undefined ||
+          m.manifestId === request.manifestId
+        );
+      } catch {
+        return false;
+      }
+    });
+    if (!artifact?.content) return summary;
+    const manifest = JSON.parse(artifact.content) as VerificationManifest;
+    summary.manifestId = manifest.manifestId ?? summary.manifestId;
+    summary.repositoryId =
+      manifest.repository?.repositoryId ?? summary.repositoryId;
+    summary.baseSha = manifest.repository?.baseSha ?? summary.baseSha;
+    summary.targetBranch =
+      manifest.publication?.targetBranch ?? summary.targetBranch;
+    summary.candidateTreeSha =
+      manifest.repository?.candidateTreeSha ?? summary.candidateTreeSha;
+    summary.verificationStatus = manifest.verification?.status;
+    summary.verifiedAt = manifest.verification?.verifiedAt;
+    summary.changedPaths = manifest.candidate?.changedPaths;
+    summary.checks = manifest.checks?.map(c => ({
+      id: c.id,
+      status: c.status,
+      tool: c.tool,
+      toolVersion: c.toolVersion,
+      exitCode: c.exitCode,
+    }));
+  } catch {
+    // Artifact store unavailable — return the request snapshot alone.
+  }
+  return summary;
+}
 
 /**
  * Server-Sent Events stream of a task's domain events (blueprint `09` §1).
@@ -207,15 +288,52 @@ export function createApiServer(options: ApiServerOptions): Server {
         return send(res, 200, { tasks: tasks.map(t => t.task) });
       }
 
+      // GET /v1/audit?projectId=...&limit=...
+      // Tenant-scoped audit/trace feed: every domain event across the
+      // project's tasks, oldest first (blueprint `09` audit access).
+      if (req.method === 'GET' && path === '/v1/audit') {
+        const projectId = url.searchParams.get('projectId');
+        if (!projectId) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'projectId query parameter is required',
+          );
+        }
+        const limitParam = Number(url.searchParams.get('limit') ?? '200');
+        const limit = Number.isFinite(limitParam)
+          ? Math.min(Math.max(Math.trunc(limitParam), 1), 1000)
+          : 200;
+        const tasks = await controlPlane.listTasks(projectId);
+        const events = tasks
+          .flatMap(t => t.events)
+          .sort((a, b) => a.occurredAt.localeCompare(b.occurredAt))
+          .slice(0, limit);
+        return send(res, 200, { events });
+      }
+
       // GET /v1/approval-requests?status=pending&taskId=...
+      // GET /v1/approval-requests/:id — request + bound candidate summary
       // POST /v1/approval-requests/:id/decision
       const requestMatch = path.match(
-        /^\/v1\/approval-requests(?:\/([^/]+)\/decision)?$/,
+        /^\/v1\/approval-requests(?:\/([^/]+)(\/decision)?)?$/,
       );
       if (requestMatch) {
         const requestId = requestMatch[1]
           ? decodeURIComponent(requestMatch[1])
           : undefined;
+        const isDecision = Boolean(requestMatch[2]);
+
+        if (req.method === 'GET' && requestId && !isDecision) {
+          const request = await controlPlane.getApprovalRequest(requestId);
+          if (!request) throw new ApprovalRequestNotFoundError(requestId);
+          const candidate = await approvalCandidateSummary(
+            controlPlane,
+            request,
+          );
+          return send(res, 200, { request, candidate });
+        }
 
         if (req.method === 'GET' && !requestId) {
           const status = url.searchParams.get('status');
@@ -227,7 +345,7 @@ export function createApiServer(options: ApiServerOptions): Server {
           return send(res, 200, { requests });
         }
 
-        if (req.method === 'POST' && requestId) {
+        if (req.method === 'POST' && requestId && isDecision) {
           const body = (await readBody(
             req,
             maxBody,

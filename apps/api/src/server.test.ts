@@ -358,4 +358,86 @@ describe('approval request API', () => {
     );
     expect(missing.status).toBe(404);
   });
+
+  it('GET /v1/approval-requests/:id returns the request and bound candidate', async () => {
+    const { controlPlane, url } = await startApi({
+      publisher: okPublisher,
+      repositoryPathFor: () => '/repos/svc',
+    });
+    const { task } = await controlPlane.submitTask(request);
+    await seedVerified(controlPlane, task.taskId);
+    await fetch(`${url}/v1/tasks/${task.taskId}/publish`, { method: 'POST' });
+
+    const listRes = await fetch(
+      `${url}/v1/approval-requests?taskId=${task.taskId}`,
+    );
+    const { requests } = (await listRes.json()) as {
+      requests: { requestId: string }[];
+    };
+
+    const detailRes = await fetch(
+      `${url}/v1/approval-requests/${requests[0]!.requestId}`,
+    );
+    expect(detailRes.status).toBe(200);
+    const body = (await detailRes.json()) as {
+      request: { requestId: string; action: string };
+      candidate: {
+        action: string;
+        candidateTreeSha?: string;
+        changedPaths?: string[];
+        verificationStatus?: string;
+        targetBranch?: string;
+      };
+    };
+    expect(body.request.requestId).toBe(requests[0]!.requestId);
+    expect(body.candidate.action).toBe('publication');
+    expect(body.candidate.candidateTreeSha).toBe(TREE_SHA);
+    expect(body.candidate.changedPaths).toEqual(['src/x.ts']);
+    expect(body.candidate.verificationStatus).toBe('verified');
+    expect(body.candidate.targetBranch).toBe('main');
+  });
+
+  it('GET /v1/approval-requests/:id returns 404 for unknown ids', async () => {
+    const { url } = await startApi();
+    const res = await fetch(`${url}/v1/approval-requests/apreq_nope`);
+    expect(res.status).toBe(404);
+  });
+});
+
+describe('audit API', () => {
+  it('returns tenant-scoped events across a project, oldest first', async () => {
+    const { controlPlane, url } = await startApi();
+    const { task: t1 } = await controlPlane.submitTask(request);
+    const { task: t2 } = await controlPlane.submitTask({
+      ...request,
+      projectId: 'proj_other',
+    });
+    await controlPlane.transition(t1.taskId, 'validating');
+    await controlPlane.transition(t1.taskId, 'queued');
+
+    const res = await fetch(`${url}/v1/audit?projectId=proj_1`);
+    expect(res.status).toBe(200);
+    const { events } = (await res.json()) as {
+      events: { eventType: string; aggregateId: string; projectId?: string }[];
+    };
+    // 'queued' has no canonical domain event — only mapped statuses emit.
+    expect(events.map(e => e.eventType)).toEqual([
+      'task.submitted',
+      'task.validated',
+    ]);
+    expect(events.every(e => e.aggregateId === t1.taskId)).toBe(true);
+    expect(t2.taskId).not.toBe(t1.taskId);
+  });
+
+  it('requires projectId and honours the limit', async () => {
+    const { controlPlane, url } = await startApi();
+    expect((await fetch(`${url}/v1/audit`)).status).toBe(400);
+
+    const { task } = await controlPlane.submitTask(request);
+    await controlPlane.transition(task.taskId, 'validating');
+    const res = await fetch(`${url}/v1/audit?projectId=proj_1&limit=1`);
+    expect(res.status).toBe(200);
+    const { events } = (await res.json()) as { events: unknown[] };
+    expect(events).toHaveLength(1);
+  });
 });

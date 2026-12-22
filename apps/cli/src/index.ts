@@ -14,7 +14,9 @@ Usage:
   aitk task request-approval <task-id> [--by <who>] [--expires <iso>] [--json]
   aitk task publish <task-id> [--approval <id>] [--json]
   aitk approvals list [--status <s>] [--task <id>] [--json]
+  aitk approvals show <request-id> [--json]
   aitk approvals decide <request-id> --by <principal> [--reject] [--reason <text>] [--expires <iso>] [--json]
+  aitk audit --project <id> [--limit <n>] [--json]
   aitk plan create <task-id> [--json]
   aitk plan show <task-id> [--json]
 `;
@@ -274,6 +276,16 @@ async function main(): Promise<number> {
       out(json, data);
       return 0;
     }
+    if (sub === 'show') {
+      const id = positional[0];
+      if (!id) throw new Error('approval request id required');
+      const { data } = await api(
+        'GET',
+        `/v1/approval-requests/${encodeURIComponent(id)}`,
+      );
+      out(json, data);
+      return 0;
+    }
     if (sub === 'decide') {
       const id = positional[0];
       if (!id) throw new Error('approval request id required');
@@ -291,6 +303,15 @@ async function main(): Promise<number> {
       return 0;
     }
     throw new Error(`unknown approvals subcommand: ${sub ?? '(none)'}`);
+  }
+
+  if (command === 'audit') {
+    const params = new URLSearchParams();
+    params.set('projectId', requireFlag(flags, 'project'));
+    if (flags.get('limit')) params.set('limit', flags.get('limit')!);
+    const { data } = await api('GET', `/v1/audit?${params.toString()}`);
+    out(json, data);
+    return 0;
   }
 
   if (command === 'plan') {
