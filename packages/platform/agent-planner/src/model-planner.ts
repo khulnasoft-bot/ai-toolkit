@@ -7,6 +7,7 @@ import type {
 } from '@ai-toolkit/platform-model-adapters';
 import type {
   AgentRole,
+  PlanContext,
   PlanGraph,
   PlanReviewer,
   PlanReviewVerdict,
@@ -250,6 +251,7 @@ function planRequest(
   task: TaskSpec,
   modelRef: string,
   options: ModelPlannerOptions,
+  context?: PlanContext,
 ): ModelRequest {
   const capabilityList = (
     options.allowedCapabilities ?? DEFAULT_PLAN_CAPABILITIES
@@ -270,6 +272,15 @@ function planRequest(
           task.constraints
             ? `Constraints: ${JSON.stringify(task.constraints)}`
             : undefined,
+          context?.repairCycle
+            ? `Repair cycle ${context.repairCycle}: the previous candidate failed verification or review. Address the evidence below in the new plan.`
+            : undefined,
+          context?.failedChecks?.length
+            ? `Failed verification checks:\n${context.failedChecks.map(c => `- ${c}`).join('\n')}`
+            : undefined,
+          context?.reviewFindings?.length
+            ? `Reviewer findings on the previous candidate:\n${context.reviewFindings.map(f => `- ${f}`).join('\n')}`
+            : undefined,
           `Allowed capability ids: ${capabilityList}`,
           `Repository base SHA: ${task.repository.baseSha}`,
         ]
@@ -289,9 +300,12 @@ function planRequest(
 export function createModelPlanner(options: ModelPlannerOptions): TaskPlanner {
   const now = options.now ?? (() => new Date());
 
-  async function generate(task: TaskSpec): Promise<PlanGraph> {
+  async function generate(
+    task: TaskSpec,
+    context?: PlanContext,
+  ): Promise<PlanGraph> {
     const response: ModelResponse = await options.model.generate(
-      planRequest(task, options.model.modelRef, options),
+      planRequest(task, options.model.modelRef, options, context),
       new AbortController().signal,
     );
     if (
@@ -328,12 +342,12 @@ export function createModelPlanner(options: ModelPlannerOptions): TaskPlanner {
   }
 
   return {
-    async plan(task) {
+    async plan(task, context) {
       try {
-        return await generate(task);
+        return await generate(task, context);
       } catch (err) {
         if (options.fallback) {
-          return options.fallback.plan(task);
+          return options.fallback.plan(task, context);
         }
         throw err;
       }

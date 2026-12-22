@@ -4,6 +4,7 @@ import { parseReviewDisposition, buildStepInput } from './role-contracts';
 import { validatePlan } from './validate';
 import { PlanValidationError, type PlanGraph, type PlanStep } from './types';
 import { normalizeModelPlan } from './model-planner';
+import { createHeuristicPlanner } from './planner';
 
 const task = {
   taskId: 'task_1',
@@ -122,6 +123,27 @@ describe('normalizeModelPlan parallelSafe clamp', () => {
     });
     expect(plan.steps[0]!.parallelSafe).toBe(true);
     expect(plan.steps[1]!.parallelSafe).toBe(false);
+  });
+});
+
+describe('heuristic planner repair context', () => {
+  it('feeds failed checks and review findings into the implement step', () => {
+    const planner = createHeuristicPlanner();
+    const plan = planner.plan(task, {
+      repairCycle: 1,
+      failedChecks: ['unit-tests:failed'],
+      reviewFindings: ['independent-reviewer high finding: missing null check'],
+    });
+    const implement = plan.steps.find(s => s.stepId === 'step_implement')!;
+    expect(implement.instructions).toContain('unit-tests:failed');
+    expect(implement.instructions).toContain('missing null check');
+  });
+
+  it('omits repair notes on the initial plan', () => {
+    const planner = createHeuristicPlanner();
+    const plan = planner.plan(task);
+    const implement = plan.steps.find(s => s.stepId === 'step_implement')!;
+    expect(implement.instructions).not.toContain('failed on the previous');
   });
 });
 

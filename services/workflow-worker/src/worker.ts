@@ -6,6 +6,7 @@ import {
   type EventEnvelope,
   type TaskSpec,
   type TaskStatus,
+  type VerificationManifest,
 } from '@ai-toolkit/platform-contracts';
 import {
   AGENT_REVIEW_ARTIFACT_KIND,
@@ -15,6 +16,7 @@ import {
   type AgentReviewRecord,
   type AgentRunsRecord,
   type AgentRunRecord,
+  type PlanContext,
   type PlanStepAgentInput,
   type UpstreamStepResult,
   type AgentRole,
@@ -378,6 +380,9 @@ export function createWorkflowWorker(deps: WorkerDeps) {
     let repairCycle = restoredRepair?.cycle ?? 0;
     let noProgressStreak = restoredRepair?.noProgressStreak ?? 0;
     let previousTreeSha = restoredRepair?.lastCandidateTreeSha;
+    // Failed checks from the most recent verification — fed into repair
+    // replans via PlanContext (recovered from artifacts on resume).
+    let lastFailedChecks: string[] = [];
     const repairSnapshot = (): RepairSnapshot => ({
       cycle: repairCycle,
       noProgressStreak,
@@ -762,6 +767,70 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         });
       };
 
+      /** Builds the PlanContext for a repair-cycle replan: reviewer
+       *  findings parsed from the just-executed plan's review steps (or
+       *  memo-replayed on resume) plus the failed verification checks.
+       *  On resume the failed checks are recovered from the latest stored
+       *  manifest artifact. */
+      const repairContext = async (
+        planGraph: PlanGraph | undefined,
+      ): Promise<PlanContext> => {
+        const findings: string[] = [];
+        if (planGraph) {
+          let outcomes = result.agentOutcomes;
+          if (outcomes.length === 0) {
+            outcomes = await replayPlanOutcomes(planGraph);
+          }
+          const stepById = new Map(planGraph.steps.map(s => [s.stepId, s]));
+          for (const o of outcomes) {
+            const step = stepById.get(o.stepId);
+            if (step?.kind !== 'review') continue;
+            const text =
+              o.outcome.status === 'completed' &&
+              typeof o.outcome.output === 'string'
+                ? o.outcome.output
+                : '';
+            const d = parseReviewDisposition(text);
+            if (!d) continue;
+            if (d.verdict === 'request_changes') {
+              findings.push(
+                `${step.role} requested changes: ${d.summary || 'no summary'}`,
+              );
+            }
+            for (const f of d.findings) {
+              findings.push(
+                `${step.role} ${f.severity} finding${f.path ? ` (${f.path})` : ''}: ${f.message}`,
+              );
+            }
+          }
+        }
+        let failedChecks = lastFailedChecks;
+        if (failedChecks.length === 0) {
+          const artifacts = await deps.controlPlane
+            .listArtifacts(taskId)
+            .catch(() => []);
+          for (let i = artifacts.length - 1; i >= 0; i--) {
+            const a = artifacts[i]!;
+            if (a.kind !== 'verification-manifest' || !a.content) continue;
+            try {
+              const m = JSON.parse(a.content) as VerificationManifest;
+              if (m.verification?.status === 'verified') break;
+              failedChecks = (m.checks ?? [])
+                .filter(c => c.status !== 'passed')
+                .map(c => `${c.id}:${c.status}`);
+              break;
+            } catch {
+              // malformed artifact — keep looking
+            }
+          }
+        }
+        return {
+          repairCycle,
+          reviewFindings: findings.slice(0, 20),
+          failedChecks,
+        };
+      };
+
       /** Executes a plan through the workflow engine; resolves to a verdict. */
       const executePlan = async (
         plan: PlanGraph,
@@ -814,6 +883,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         verdict: 'verified' | 'needs_changes' | 'failed' | 'integrity_failure';
         manifestId?: string;
         candidateTreeSha?: string;
+        failedChecks: string[];
       }> => {
         if (!workspace || !deps.verification) {
           // No workspace/verifier: agent self-report is not verification.
@@ -824,7 +894,10 @@ export function createWorkflowWorker(deps: WorkerDeps) {
             artifactIds: result.artifactIds,
             reason: 'no verification service configured',
           });
-          return { verdict: allCompleted ? 'needs_changes' : 'failed' };
+          return {
+            verdict: allCompleted ? 'needs_changes' : 'failed',
+            failedChecks: [],
+          };
         }
         const identity = await workspace.candidateIdentity();
         const artifactId = createId(ID_PREFIXES.artifact);
@@ -894,6 +967,9 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           verdict,
           manifestId: manifest.manifestId,
           candidateTreeSha: manifest.repository.candidateTreeSha,
+          failedChecks: manifest.checks
+            .filter(c => c.status !== 'passed')
+            .map(c => `${c.id}:${c.status}`),
         };
       };
 
@@ -942,8 +1018,9 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           return result;
         }
 
-        const { verdict, manifestId, candidateTreeSha } =
+        const { verdict, manifestId, candidateTreeSha, failedChecks } =
           await verifyCandidate();
+        lastFailedChecks = failedChecks;
         const priorTreeSha = previousTreeSha;
         if (candidateTreeSha) {
           noProgressStreak =
@@ -1002,7 +1079,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           reason: 'verification requested changes',
         });
         phase = PHASE_ORDER.planning!;
-        plan = await planner.plan(task);
+        plan = await planner.plan(task, await repairContext(plan));
         result.planId = plan.planId;
       }
     } catch (err) {

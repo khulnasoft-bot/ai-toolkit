@@ -68,12 +68,28 @@ export class PlanValidationError extends Error {
 }
 
 /**
+ * Optional context for repair-cycle replans (roadmap Phase 4 bounded
+ * repair loops): evidence from the previous candidate — reviewer findings
+ * and verification checks that did not pass — so the next plan can address
+ * them explicitly instead of starting blind.
+ */
+export interface PlanContext {
+  /** Repair cycle index; 0/undefined = initial plan. */
+  repairCycle?: number;
+  /** Reviewer findings from the previous candidate (bounded list). */
+  reviewFindings?: string[];
+  /** `id:status` of verification checks that did not pass. */
+  failedChecks?: string[];
+}
+
+/**
  * Planner port: produces a plan for a task. May be synchronous (heuristic)
  * or asynchronous (model-driven). The result is always validated before
- * persistence by callers.
+ * persistence by callers. `context` carries repair-cycle evidence on
+ * re-plans; initial plans receive `undefined`.
  */
 export interface TaskPlanner {
-  plan(task: TaskSpec): PlanGraph | Promise<PlanGraph>;
+  plan(task: TaskSpec, context?: PlanContext): PlanGraph | Promise<PlanGraph>;
 }
 
 /** Verdict from a plan reviewer pass (model-driven or heuristic). */

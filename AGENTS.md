@@ -190,7 +190,10 @@ continuous intelligence until their prerequisites are in place.
   `PlanStep.modelRef` or be routed per role via
   `WorkerDeps.roleRouteHints`; `PlanStep.budget` overrides merge over
   worker defaults while task-level deadline/cost caps still bind, and the
-  resolved `modelRef` is recorded in `agent-runs` evidence.
+  resolved `modelRef` is recorded in `agent-runs` evidence. Repair-cycle
+  replans receive a `PlanContext` (`repairCycle`, `reviewFindings`,
+  `failedChecks`) built from reviewer dispositions and non-passed
+  verification checks — recovered from artifacts/memo on resume.
 - Known platform gaps are tracked in `architecture/OPEN-ISSUES.md` (crash-resume
   of intermediate task states, live eval baseline, MinIO verification, C10
   process-crash test, general outbox). GitHub issues are disabled on the
