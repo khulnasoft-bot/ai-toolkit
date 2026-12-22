@@ -4,6 +4,21 @@
     "target": "ES2018",
     "lib": ["dom", "dom.iterable", "ES2022"],
     "types": ["vitest/globals", "@types/node"],
+    // Force all `react`/`react-dom` type resolution (including inside
+    // dependency .d.ts files) to this package's React 19 types. Without
+    // this, packages that don't declare an @types/react peer fall back to
+    // the hoisted @types/react@18 in the pnpm virtual store, producing
+    // duplicate-React-types errors.
+    "baseUrl": ".",
+    "paths": {
+      "react": ["./node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime.d.ts"],
+      "react/jsx-dev-runtime": [
+        "./node_modules/@types/react/jsx-dev-runtime.d.ts"
+      ],
+      "react-dom": ["./node_modules/@types/react-dom/index.d.ts"],
+      "react-dom/client": ["./node_modules/@types/react-dom/client.d.ts"]
+    },
     "stripInternal": true,
     "composite": true,
     "rootDir": "src",
