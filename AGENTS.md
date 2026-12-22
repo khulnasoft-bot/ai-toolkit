@@ -191,6 +191,16 @@ continuous intelligence until their prerequisites are in place.
   marked `cacheable: true` memoize `{status, exitCode}` keyed on the exact
   candidate tree sha + command + tool identity + policy version, scoped per
   `task.projectId`.
+- Engineering intelligence (Phase 7 substrate): `packages/platform/intelligence`
+  (`@ai-toolkit/platform-intelligence`) derives evidence-linked
+  `EngineeringRecommendation`s from a `RepoIndex` (`deriveRecommendations` —
+  missing test coverage, oversized files, unresolved relative imports,
+  unused deps; every rec carries `sourceRevision` + `EvidenceRef`s).
+  `createRecommendationStore` upserts by `dedupeKey` and preserves
+  dismiss/act dispositions across re-derivation; `createMemoryStore` +
+  `memoryIsStale` implement provenance-aware project memories with
+  `until-revision-change`/`ttl`/`manual` revalidation. In-memory only —
+  Postgres persistence, scheduled scans, and API surfacing are not yet wired.
 - Developer console (Phase 6): `apps/console` (`@ai-toolkit/console`) is a
   zero-dependency workbench — serves a single-page UI (tasks, plan, events,
   pending approvals with bound-candidate detail, project audit feed) and
