@@ -177,7 +177,13 @@ continuous intelligence until their prerequisites are in place.
   `AITK_VERIFICATION_CHECKS` JSON. The poller claims `submitted` plus resumable
   intermediate states (`validating`…`needs_changes`); `runTask` resumes from
   the task's current phase and reuses surviving workspaces
-  (`WorkspaceSpec.reuseExisting`).
+  (`WorkspaceSpec.reuseExisting`). Capability scheduling:
+  `AITK_WORKER_CAPABILITIES` (comma-separated) restricts the poller to tasks
+  whose `requiredCapabilities` it can serve; unset = claim all.
+- Remote cache: `packages/platform/object-store/src/cache.ts` provides a
+  content-addressed `RemoteCache` over `ObjectStore` — keys include tenant
+  scope, toolchain fingerprint, and input hashes; sha256 integrity envelopes
+  treat corrupted/tampered entries as misses (fail closed).
 - Multi-agent evidence (Phase 4 slice): plan steps get typed
   `PlanStepAgentInput` (objective + truncated `upstream` dependency
   outcomes) from `@ai-toolkit/platform-agent-planner` `role-contracts`.

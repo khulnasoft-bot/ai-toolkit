@@ -293,6 +293,13 @@ export async function createWorkerFromEnv(
     concurrency: env.AITK_WORKER_CONCURRENCY
       ? Number(env.AITK_WORKER_CONCURRENCY)
       : undefined,
+    // Capability scheduling: comma-separated worker capabilities
+    // (e.g. AITK_WORKER_CAPABILITIES=linux,gpu). Unset = accept all tasks.
+    capabilities: env.AITK_WORKER_CAPABILITIES
+      ? env.AITK_WORKER_CAPABILITIES.split(',')
+          .map(c => c.trim())
+          .filter(Boolean)
+      : undefined,
     onError: (taskId, error) =>
       log.warn(`task ${taskId} failed: ${String(error)}`),
   });
