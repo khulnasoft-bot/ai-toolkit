@@ -184,6 +184,13 @@ continuous intelligence until their prerequisites are in place.
   content-addressed `RemoteCache` over `ObjectStore` — keys include tenant
   scope, toolchain fingerprint, and input hashes; sha256 integrity envelopes
   treat corrupted/tampered entries as misses (fail closed).
+  `createObjectStoreFromEnv` (`env-store.ts`) selects fs (`AITK_OBJECT_STORE=fs`,
+  `AITK_OBJECT_STORE_ROOT`) or S3/MinIO (`AITK_OBJECT_STORE=s3` + `AITK_S3_*`).
+  `apps/worker` enables verification-check caching with
+  `AITK_VERIFICATION_CACHE=1` + a configured object store: `CommandCheck`s
+  marked `cacheable: true` memoize `{status, exitCode}` keyed on the exact
+  candidate tree sha + command + tool identity + policy version, scoped per
+  `task.projectId`.
 - Multi-agent evidence (Phase 4 slice): plan steps get typed
   `PlanStepAgentInput` (objective + truncated `upstream` dependency
   outcomes) from `@ai-toolkit/platform-agent-planner` `role-contracts`.
