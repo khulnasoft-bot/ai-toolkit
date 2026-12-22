@@ -17,6 +17,7 @@ import {
   type AgentRunRecord,
   type PlanStepAgentInput,
   type UpstreamStepResult,
+  type AgentRole,
   createHeuristicPlanner,
   type PlanGraph,
   type PlanStep,
@@ -30,6 +31,7 @@ import {
 import {
   createModelRouter,
   type ModelRouter,
+  type RouteRequest,
 } from '@ai-toolkit/platform-model-router';
 import type { ModelPort } from '@ai-toolkit/platform-model-adapters';
 import {
@@ -163,6 +165,12 @@ export interface WorkerDeps {
   /** Model ports keyed by modelRef; router picks among registered descriptors. */
   models: Record<string, ModelPort>;
   router?: ModelRouter;
+  /**
+   * Per-role routing hints merged over the base route request
+   * (`['text','tools']`) when no `PlanStep.modelRef` pin is set — e.g.
+   * `{ 'independent-reviewer': { minQualityTier: 3 } }`.
+   */
+  roleRouteHints?: Partial<Record<AgentRole, RouteRequest>>;
   tools?: ToolRegistry;
   agentRuntime?: AgentRuntime;
   planner?: TaskPlanner;
@@ -264,12 +272,23 @@ export function createWorkflowWorker(deps: WorkerDeps) {
   const leases = deps.leases ?? createLeaseManager(now);
   const workspaceBackend = deps.workspaceBackend ?? createGitWorktreeBackend();
 
-  function modelFor(task: TaskSpec): { model: ModelPort; modelRef: string } {
-    const decision = router.route({ requiredCapabilities: ['text', 'tools'] });
-    const model = deps.models[decision.modelRef];
-    if (!model)
-      throw new Error(`no ModelPort registered for ${decision.modelRef}`);
-    return { model, modelRef: decision.modelRef };
+  /** Resolves the ModelPort for one plan step: an explicit
+   *  `PlanStep.modelRef` pin wins; otherwise the router picks among
+   *  registered descriptors using the base request plus any per-role
+   *  hints from `WorkerDeps.roleRouteHints`. */
+  function modelForStep(step: PlanStep): {
+    model: ModelPort;
+    modelRef: string;
+  } {
+    const modelRef =
+      step.modelRef ??
+      router.route({
+        requiredCapabilities: ['text', 'tools'],
+        ...deps.roleRouteHints?.[step.role],
+      }).modelRef;
+    const model = deps.models[modelRef];
+    if (!model) throw new Error(`no ModelPort registered for ${modelRef}`);
+    return { model, modelRef };
   }
 
   function makeRuntime(
@@ -410,7 +429,6 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         });
       }
 
-      const { model, modelRef } = modelFor(task);
       const registry = createToolRegistry();
       for (const t of tools.list()) {
         const full = tools.get(t.id);
@@ -420,7 +438,17 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         for (const t of createWorkspaceTools(workspace)) registry.register(t);
       }
       const workspaceRoot = workspace?.root ?? '.';
-      const runtime = makeRuntime(model, workspaceRoot, registry);
+      // One runtime per resolved modelRef — steps may route to different
+      // models (per-role hints or PlanStep.modelRef pins).
+      const runtimes = new Map<string, AgentRuntime>();
+      const runtimeFor = (model: ModelPort, modelRef: string): AgentRuntime => {
+        let rt = runtimes.get(modelRef);
+        if (!rt) {
+          rt = makeRuntime(model, workspaceRoot, registry);
+          runtimes.set(modelRef, rt);
+        }
+        return rt;
+      };
 
       /** Overall task deadline from constraints.deadlineSeconds (if set). */
       const taskDeadlineMs = task.constraints?.deadlineSeconds
@@ -435,7 +463,12 @@ export function createWorkflowWorker(deps: WorkerDeps) {
       // artifacts. Cleared on every plan execution (each repair cycle).
       const completedSteps = new Map<
         string,
-        { step: PlanStep; agentRunId?: string; outcome: AgentOutcome<unknown> }
+        {
+          step: PlanStep;
+          agentRunId?: string;
+          modelRef?: string;
+          outcome: AgentOutcome<unknown>;
+        }
       >();
 
       /** Upstream dependency outcomes for a step's typed agent input. */
@@ -478,18 +511,28 @@ export function createWorkflowWorker(deps: WorkerDeps) {
             return;
           }
         }
-        const stepDeadline = new Date(now().getTime() + 120_000);
+        // Per-step budget overrides merge over the defaults; task-level
+        // deadline and cost caps still bind (a step cannot exceed them).
+        const stepBudget = step.budget ?? {};
+        const deadlineCandidates = [
+          now().getTime() + 120_000,
+          stepBudget.deadlineAt ? Date.parse(stepBudget.deadlineAt) : undefined,
+          taskDeadlineMs,
+        ].filter((v): v is number => v !== undefined);
         const deadline = new Date(
-          taskDeadlineMs !== undefined
-            ? Math.min(stepDeadline.getTime(), taskDeadlineMs)
-            : stepDeadline.getTime(),
+          Math.min(...deadlineCandidates),
         ).toISOString();
+        const costCaps = [
+          task.constraints?.maxCostMicros,
+          stepBudget.maxCostMicros,
+        ].filter((v): v is number => v !== undefined);
         const input: PlanStepAgentInput = buildStepInput(
           task,
           step,
           upstreamFor(step),
           { leaseId: lease.leaseId, fencingToken: lease.fencingToken },
         );
+        const { model: stepModel, modelRef: stepModelRef } = modelForStep(step);
         const assignment: RoutedAssignment<PlanStepAgentInput> = {
           taskId: task.taskId,
           taskRunId: createId('run'),
@@ -509,19 +552,22 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           allowedCapabilities: step.allowedCapabilities,
           budget: {
             deadlineAt: deadline,
-            maxModelCalls: 10,
-            maxToolCalls: 20,
-            maxTokens: 200_000,
-            maxCostMicros: task.constraints?.maxCostMicros,
+            maxModelCalls: stepBudget.maxModelCalls ?? 10,
+            maxToolCalls: stepBudget.maxToolCalls ?? 20,
+            maxTokens: stepBudget.maxTokens ?? 200_000,
+            maxCostMicros: costCaps.length ? Math.min(...costCaps) : undefined,
           },
           contextArtifactIds: [],
-          modelRef,
+          modelRef: stepModelRef,
         };
         deps.crashHook?.('before_agent_run', {
           taskId: task.taskId,
           stepId: step.stepId,
         });
-        const outcome = await runtime.run(assignment, ctx.signal);
+        const outcome = await runtimeFor(stepModel, stepModelRef).run(
+          assignment,
+          ctx.signal,
+        );
         deps.crashHook?.('after_agent_run', {
           taskId: task.taskId,
           stepId: step.stepId,
@@ -530,12 +576,13 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         if (ctx.memoKey && deps.agentRunMemo) {
           await deps.agentRunMemo.recordCompleted(ctx.memoKey, outcome, {
             role: step.role,
-            modelRef,
+            modelRef: stepModelRef,
           });
         }
         completedSteps.set(step.stepId, {
           step,
           agentRunId: assignment.agentRunId,
+          modelRef: stepModelRef,
           outcome,
         });
         result.agentOutcomes.push({ stepId: step.stepId, outcome });
@@ -672,6 +719,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
             kind: step.kind,
             role: step.role,
             agentRunId: done?.agentRunId,
+            modelRef: done?.modelRef,
             status: o.outcome.status,
           });
           if (step.kind !== 'review') continue;

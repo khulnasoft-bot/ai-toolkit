@@ -39,7 +39,14 @@ export interface PlanStep {
    * same dependency depth (default true only for read-only roles).
    */
   parallelSafe?: boolean;
-  /** Optional per-step budget overrides. */
+  /**
+   * Optional pinned model reference for this step's agent run. When set it
+   * bypasses role-based routing; the worker fails if no ModelPort is
+   * registered for it.
+   */
+  modelRef?: string;
+  /** Optional per-step budget overrides (merged over worker defaults;
+   *  task-level cost/deadline caps still apply). */
   budget?: Partial<AgentAssignment<unknown>['budget']>;
 }
 

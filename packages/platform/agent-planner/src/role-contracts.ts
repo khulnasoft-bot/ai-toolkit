@@ -163,6 +163,8 @@ export interface AgentRunRecord {
   kind: PlanStepKind;
   role: AgentRole;
   agentRunId?: string;
+  /** Model the step's agent run resolved to (routing evidence). */
+  modelRef?: string;
   status: string;
 }
 

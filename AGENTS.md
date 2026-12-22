@@ -186,7 +186,11 @@ continuous intelligence until their prerequisites are in place.
   `agent-runs` + `agent-review` artifacts bound to `candidateTreeSha`;
   `controlPlane.publish` rejects plans containing review steps unless an
   approving `ReviewDisposition` from a reviewer role exists for that exact
-  candidate (`IndependentReviewError` → HTTP 409).
+  candidate (`IndependentReviewError` → HTTP 409). Steps may pin
+  `PlanStep.modelRef` or be routed per role via
+  `WorkerDeps.roleRouteHints`; `PlanStep.budget` overrides merge over
+  worker defaults while task-level deadline/cost caps still bind, and the
+  resolved `modelRef` is recorded in `agent-runs` evidence.
 - Known platform gaps are tracked in `architecture/OPEN-ISSUES.md` (crash-resume
   of intermediate task states, live eval baseline, MinIO verification, C10
   process-crash test, general outbox). GitHub issues are disabled on the

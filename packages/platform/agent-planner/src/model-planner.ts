@@ -99,7 +99,9 @@ Output ONLY a JSON object of the form:
       "instructions": "detailed instructions for the agent",
       "allowedCapabilities": ["capability.id"],
       "dependsOn": ["step_id"],
-      "parallelSafe": true
+      "parallelSafe": true,
+      "modelRef": "optional pinned model reference",
+      "budget": {"maxModelCalls": 5, "maxToolCalls": 10}
     }
   ]
 }
@@ -175,7 +177,38 @@ function normalizeStep(
     // model output cannot widen concurrency for workspace-writing steps.
     parallelSafe:
       READ_ONLY_ROLES.has(role as AgentRole) && s.parallelSafe !== false,
+    modelRef: asString(s.modelRef),
+    budget: normalizeBudget(s.budget),
   };
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+const BUDGET_NUMBER_KEYS = [
+  'maxModelCalls',
+  'maxTokens',
+  'maxCostMicros',
+  'maxToolCalls',
+] as const;
+
+/** Keeps only well-formed numeric budget overrides from model output. */
+function normalizeBudget(raw: unknown): PlanStep['budget'] | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined;
+  const r = raw as Record<string, unknown>;
+  const budget: NonNullable<PlanStep['budget']> = {};
+  for (const key of BUDGET_NUMBER_KEYS) {
+    const v = r[key];
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      budget[key] = v;
+    }
+  }
+  const deadlineAt = asString(r.deadlineAt);
+  if (deadlineAt && !Number.isNaN(Date.parse(deadlineAt))) {
+    budget.deadlineAt = deadlineAt;
+  }
+  return Object.keys(budget).length ? budget : undefined;
 }
 
 export function normalizeModelPlan(
