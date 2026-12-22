@@ -202,12 +202,21 @@ continuous intelligence until their prerequisites are in place.
   `until-revision-change`/`ttl`/`manual` revalidation. Persistence:
   migration `0007_intelligence.sql` (`project_memories`,
   `project_recommendations`) + `createPostgresIntelligenceStores`
-  (control-plane, DATABASE_URL-gated tests in `pg-intelligence.test.ts`);
+  (control-plane, DATABASE*URL-gated tests in `pg-intelligence.test.ts`);
   `ControlPlaneOptions.intelligence` injects the stores (in-memory
   defaults). API: `GET/POST /v1/recommendations`,
   `POST /v1/recommendations/:id/decision`, `GET/POST /v1/memories`,
-  `POST /v1/memories/:id/revalidate|retract`. Scheduled scan runners and
-  console surfacing are not yet wired.
+  `POST /v1/memories/:id/revalidate|retract`. `apps/scanner`
+  (`@ai-toolkit/scanner`) is the scheduled scan runner:
+  `AITK_SCAN_REPOS` (JSON `[{repositoryId,url,projectId?,ref?}]`),
+  `AITK_SCAN_INTERVAL_MS` (default 1h), `AITK_SCAN_ONCE=1` for a single
+  pass. Each tick resolves the ref via `git ls-remote`
+  (`RepositoryIndexer.resolveRemoteHead`), indexes the pinned snapshot via
+  `indexRemote`, runs `deriveRecommendations`, and upserts through the
+  control plane (Postgres stores when `DATABASE_URL` is set; snapshot
+  tarballs cached via `AITK_OBJECT_STORE*`/`AITK_S3*\*`). Per-repo failures
+  are isolated in the scan report. Dependency/security watch and
+  productivity metrics are not yet wired.
 - Developer console (Phase 6): `apps/console` (`@ai-toolkit/console`) is a
   zero-dependency workbench — serves a single-page UI (tasks, plan, events,
   pending approvals with bound-candidate detail, project audit feed) and

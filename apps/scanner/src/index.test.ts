@@ -1,0 +1,92 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { createRecommendationStore } from '@ai-toolkit/platform-intelligence';
+import { createRepositoryIndexer } from '@ai-toolkit/repository-indexer';
+import { scanOnce, type ScanRepo } from './index';
+
+const dirs: string[] = [];
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+/** Repo with an exported symbol and no test file → coverage findings. */
+function makeRepo(): { repo: string; sha: string } {
+  const repo = mkdtempSync(join(tmpdir(), 'aitk-scan-src-'));
+  dirs.push(repo);
+  git(repo, ['init', '-q']);
+  git(repo, ['config', 'user.email', 't@t']);
+  git(repo, ['config', 'user.name', 't']);
+  writeFileSync(
+    join(repo, 'src.ts'),
+    'export function uncovered() {\n  return 42;\n}\n',
+  );
+  writeFileSync(join(repo, 'package.json'), '{"name":"fixture"}\n');
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-qm', 'init']);
+  return { repo, sha: git(repo, ['rev-parse', 'HEAD']) };
+}
+
+afterAll(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
+function deps() {
+  const store = createRecommendationStore();
+  const upserted: string[] = [];
+  return {
+    store,
+    upserted,
+    deps: {
+      indexer: createRepositoryIndexer(),
+      upsertRecommendations: async (
+        input: Array<Parameters<typeof store.upsert>[0]>,
+      ) => {
+        upserted.push(...input.map(r => r.dedupeKey));
+        return Promise.all(input.map(r => store.upsert(r)));
+      },
+    },
+  };
+}
+
+describe('scan runner', () => {
+  it('indexes a repo at resolved HEAD and upserts project-stamped recommendations', async () => {
+    const { repo, sha } = makeRepo();
+    const { store, deps: d } = deps();
+    const repos: ScanRepo[] = [
+      { repositoryId: 'repo_scan', url: repo, projectId: 'proj_1' },
+    ];
+
+    const [report] = await scanOnce(repos, d);
+    expect(report!.error).toBeUndefined();
+    expect(report!.commitSha).toBe(sha);
+    expect(report!.recommendations).toBeGreaterThan(0);
+
+    const listed = await store.list({ repositoryId: 'repo_scan' });
+    expect(listed.length).toBe(report!.recommendations);
+    expect(listed.every(r => r.projectId === 'proj_1')).toBe(true);
+    expect(listed.every(r => r.sourceRevision === sha)).toBe(true);
+  });
+
+  it('a failing repo reports an error without blocking the rest', async () => {
+    const { repo } = makeRepo();
+    const { deps: d } = deps();
+    const reports = await scanOnce(
+      [
+        {
+          repositoryId: 'repo_bad',
+          url: join(tmpdir(), 'aitk-does-not-exist-xyz'),
+        },
+        { repositoryId: 'repo_ok', url: repo },
+      ],
+      d,
+    );
+    expect(reports[0]!.error).toBeDefined();
+    expect(reports[0]!.recommendations).toBe(0);
+    expect(reports[1]!.error).toBeUndefined();
+    expect(reports[1]!.recommendations).toBeGreaterThan(0);
+  });
+});
