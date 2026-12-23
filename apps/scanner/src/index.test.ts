@@ -93,6 +93,49 @@ describe('scan runner', () => {
     expect(reports[1]!.recommendations).toBeGreaterThan(0);
   });
 
+  it('derives architecture-drift recommendations between consecutive scans', async () => {
+    const { repo } = makeRepo();
+    const store = createRecommendationStore();
+    const previousIndexes = new Map();
+    const scanDeps = {
+      indexer: createRepositoryIndexer(),
+      upsertRecommendations: (
+        input: Array<Parameters<typeof store.upsert>[0]>,
+      ) => Promise.all(input.map(r => store.upsert(r))),
+      previousIndexes,
+    };
+    const repos: ScanRepo[] = [{ repositoryId: 'repo_drift', url: repo }];
+
+    const [first] = await scanOnce(repos, scanDeps);
+    expect(first!.drift ?? 0).toBe(0); // no baseline on first scan
+
+    // Add a dependency → dependency-added drift on the next scan.
+    writeFileSync(
+      join(repo, 'package.json'),
+      '{"name":"fixture","dependencies":{"lodash":"^4.0.0","react":"^19.0.0"}}\n',
+    );
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'add react']);
+
+    const [second] = await scanOnce(repos, scanDeps);
+    expect(second!.error).toBeUndefined();
+    expect(second!.drift).toBeGreaterThan(0);
+
+    const listed = await store.list({
+      repositoryId: 'repo_drift',
+      kind: 'architecture-drift',
+    });
+    expect(listed.length).toBeGreaterThan(0);
+    expect(
+      listed.some(
+        r =>
+          r.dedupeKey.includes('dependency-added') &&
+          r.dedupeKey.includes('react'),
+      ),
+    ).toBe(true);
+    expect(listed[0]!.sourceRevision).toBe(second!.commitSha);
+  });
+
   it('derives security-advisory recommendations via the advisory feed', async () => {
     const { repo } = makeRepo();
     const store = createRecommendationStore();

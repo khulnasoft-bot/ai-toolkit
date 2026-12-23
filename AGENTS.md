@@ -216,18 +216,21 @@ continuous intelligence until their prerequisites are in place.
   (`RepositoryIndexer.resolveRemoteHead`), indexes the pinned snapshot via
   `indexRemote`, runs `deriveRecommendations`, and upserts through the
   control plane (Postgres stores when `DATABASE_URL` is set; snapshot
-  tarballs cached via `AITK_OBJECT_STORE*`/`AITK_S3_*`). Per-repo failures
-  are isolated in the scan report. Productivity metrics:
-  `ControlPlane.getProjectMetrics(projectId)` / `GET /v1/metrics?projectId=`
-  compute longitudinal measures (durations, repair cycles, verification
-  pass rate, publication rate) from the domain-event log — methodology is
-  documented in the payload (`services/control-plane/src/metrics.ts`) and
-  surfaced in the console's Insights panel. Dependency/security watch:
-  `PackageNode.dependencyVersions` records declared ranges; the scanner
-  queries OSV (`apps/scanner/src/osv.ts`, `AITK_OSV_ENDPOINT`, disable
-  with `AITK_SCAN_SECURITY_WATCH=0`) per declared dep and
-  `deriveSecurityRecommendations` emits `security-advisory` recs (new
-  `RecommendationKind`, per-dep dedupe key, severity-aware confidence).
+  tarballs cached via `AITK_OBJECT_STORE*`/`AITK*S3*\*`). Per-repo failures
+are isolated in the scan report. Productivity metrics:
+`ControlPlane.getProjectMetrics(projectId)`/`GET /v1/metrics?projectId=`
+compute longitudinal measures (durations, repair cycles, verification
+pass rate, publication rate) from the domain-event log — methodology is
+documented in the payload (`services/control-plane/src/metrics.ts`) and
+surfaced in the console's Insights panel. Dependency/security watch:
+`PackageNode.dependencyVersions` records declared ranges; the scanner
+queries OSV (`apps/scanner/src/osv.ts`, `AITK_OSV_ENDPOINT`, disable
+with `AITK_SCAN_SECURITY_WATCH=0`) per declared dep and
+`deriveSecurityRecommendations`emits`security-advisory`recs (new`RecommendationKind`, per-dep dedupe key, severity-aware confidence).
+Architecture drift: `deriveArchitectureDrift`/`deriveDriftRecommendations`
+(`platform-intelligence/src/drift.ts`) diffs consecutive `RepoIndex`snapshots — package add/remove, dependency-edge add/remove, exported
+symbol add/remove, and new internal dependency cycles — and emits`architecture-drift`recommendations. The scanner keeps a`previousIndexes` baseline map (`ScanDeps.previousIndexes`; `createScanner`supplies one by default) so each interval tick diffs against the prior
+scan;`ScanReport.drift` counts drift-derived recs.
 - Developer console (Phase 6): `apps/console` (`@ai-toolkit/console`) is a
   zero-dependency workbench — serves a single-page UI (tasks, plan, events,
   pending approvals with bound-candidate detail, project audit feed) and

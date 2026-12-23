@@ -20,7 +20,9 @@ export type RecommendationKind =
   /** Package manifest dependency never imported anywhere in the repo. */
   | 'unused-dependency'
   /** Declared dependency with known security advisories (OSV feed). */
-  | 'security-advisory';
+  | 'security-advisory'
+  /** Structural change between consecutive repository scans (Phase 7 drift). */
+  | 'architecture-drift';
 
 export type RecommendationConfidence = 'high' | 'medium' | 'low';
 

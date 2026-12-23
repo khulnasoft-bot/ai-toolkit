@@ -349,6 +349,7 @@ export function createApiServer(options: ApiServerOptions): Server {
               | 'unresolved-internal-import'
               | 'unused-dependency'
               | 'security-advisory'
+              | 'architecture-drift'
               | null) ?? undefined,
         });
         return send(res, 200, { recommendations });

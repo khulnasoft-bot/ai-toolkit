@@ -6,10 +6,12 @@ import {
 import { createObjectStoreFromEnv } from '@ai-toolkit/platform-object-store';
 import {
   createRecommendationStore,
+  deriveDriftRecommendations,
   deriveRecommendations,
   deriveSecurityRecommendations,
   type SecurityAdvisory,
 } from '@ai-toolkit/platform-intelligence';
+import type { RepoIndex } from '@ai-toolkit/platform-repo-index';
 import { baseVersion, createOsvClient } from './osv';
 import {
   createRepositoryIndexer,
@@ -34,6 +36,8 @@ export interface ScanReport {
   repositoryId: string;
   commitSha?: string;
   recommendations: number;
+  /** Architecture-drift findings converted to recommendations this scan. */
+  drift?: number;
   error?: string;
 }
 
@@ -59,6 +63,13 @@ export interface ScanDeps {
   }) => Promise<SecurityAdvisory[]>;
   /** Max dependencies queried per scan (default 100). */
   maxAdvisoryQueries?: number;
+  /**
+   * Last successfully scanned index per repository, used as the drift
+   * baseline. `createScanner` supplies a shared map by default so
+   * consecutive interval scans diff against each other; standalone
+   * `scanRepository` calls without it skip drift detection.
+   */
+  previousIndexes?: Map<string, RepoIndex>;
   log?: (msg: string) => void;
 }
 
@@ -116,6 +127,24 @@ export async function scanRepository(
       projectId: repo.projectId ?? r.projectId,
     }));
 
+    // Architecture drift: diff against the previous scan's index when the
+    // scanner retains one. First scan (or restart) has no baseline.
+    const baseline = deps.previousIndexes?.get(repo.repositoryId);
+    let driftCount = 0;
+    if (baseline && baseline.commitSha !== index.commitSha) {
+      const { recommendations: driftRecs } = deriveDriftRecommendations(
+        baseline,
+        index,
+      );
+      driftCount = driftRecs.length;
+      recommendations.push(
+        ...driftRecs.map(r => ({
+          ...r,
+          projectId: repo.projectId ?? r.projectId,
+        })),
+      );
+    }
+
     // Dependency/security watch: query the advisory feed for every
     // declared dependency, then derive security-advisory recommendations.
     if (deps.queryAdvisories) {
@@ -142,13 +171,16 @@ export async function scanRepository(
     if (recommendations.length > 0) {
       await deps.upsertRecommendations(recommendations);
     }
+    deps.previousIndexes?.set(repo.repositoryId, index);
     deps.log?.(
-      `${repo.repositoryId}@${commitSha.slice(0, 12)}: ${recommendations.length} recommendations`,
+      `${repo.repositoryId}@${commitSha.slice(0, 12)}: ${recommendations.length} recommendations` +
+        (driftCount > 0 ? ` (${driftCount} drift)` : ''),
     );
     return {
       repositoryId: repo.repositoryId,
       commitSha,
       recommendations: recommendations.length,
+      drift: driftCount,
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -186,6 +218,11 @@ export function createScanner(options: {
   intervalMs?: number;
 }): Scanner {
   const intervalMs = options.intervalMs ?? 3_600_000;
+  // Shared baseline store so interval scans diff against the previous tick.
+  const deps: ScanDeps = {
+    ...options.deps,
+    previousIndexes: options.deps.previousIndexes ?? new Map(),
+  };
   let timer: NodeJS.Timeout | undefined;
   let running = false;
 
@@ -193,14 +230,14 @@ export function createScanner(options: {
     if (running) return; // never overlap scans
     running = true;
     try {
-      await scanOnce(options.repos, options.deps);
+      await scanOnce(options.repos, deps);
     } finally {
       running = false;
     }
   }
 
   return {
-    scanOnce: () => scanOnce(options.repos, options.deps),
+    scanOnce: () => scanOnce(options.repos, deps),
     start() {
       if (timer) return;
       void tick();
@@ -306,6 +343,7 @@ export async function main(): Promise<void> {
     for (const r of reports) {
       console.log(
         `${r.repositoryId}: ${r.recommendations} recommendations` +
+          (r.drift ? ` (${r.drift} drift)` : '') +
           (r.commitSha ? ` @ ${r.commitSha.slice(0, 12)}` : '') +
           (r.error ? ` (error: ${r.error})` : ''),
       );
