@@ -134,6 +134,18 @@ export interface ControlPlaneOptions {
     recommendations?: RecommendationStore;
     memories?: MemoryStore;
   };
+  /**
+   * Generic producer-side outbox for non-task aggregate envelopes
+   * (`createPostgresOutbox`). When set, lifecycle signals that originate
+   * outside the task aggregate — verification completion and publication
+   * outcomes — are additionally appended under their own aggregate type/id
+   * so consumers can subscribe per-aggregate. The task-aggregate event
+   * remains the authoritative durable record; aggregate fan-out is
+   * best-effort and never fails the operation.
+   */
+  outbox?: {
+    append(events: EventEnvelope[]): Promise<void>;
+  };
 }
 
 export interface ControlPlane {
@@ -332,6 +344,42 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
     await store.appendEvents(record.task.taskId, [event]);
     record.events = [...record.events, event];
     return event;
+  }
+
+  /**
+   * Appends a non-task aggregate envelope (verification, draft-pr,
+   * publication) to the generic outbox, causally linked to the task event
+   * that triggered it. Best-effort: the task-aggregate event is already
+   * durable, so a fan-out failure must not fail the operation.
+   */
+  async function emitAggregateEnvelope(
+    record: StoredTask,
+    aggregateType: string,
+    aggregateId: string,
+    eventType: DomainEventType,
+    payload: Record<string, unknown>,
+    causationId?: string,
+  ): Promise<void> {
+    if (!options.outbox) return;
+    const task = record.task;
+    const event: EventEnvelope = {
+      eventId: createId(ID_PREFIXES.event),
+      eventType,
+      schemaVersion: EVENT_SCHEMA_VERSION,
+      occurredAt: clock().toISOString(),
+      projectId: task.projectId,
+      aggregateType,
+      aggregateId,
+      correlationId: task.taskId,
+      causationId,
+      producer,
+      payload,
+    };
+    try {
+      await options.outbox.append([event]);
+    } catch {
+      // Fan-out is auxiliary; the task-aggregate event remains authoritative.
+    }
   }
 
   async function persistTransition(
@@ -668,12 +716,25 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
         try {
           const manifest = JSON.parse(artifact.content) as VerificationManifest;
           if (manifest?.manifestId && manifest?.verification?.status) {
-            await emitEvent(stored, 'verification.completed', {
+            const payload = {
               manifestId: manifest.manifestId,
               verificationStatus: manifest.verification.status,
               candidateTreeSha: manifest.repository?.candidateTreeSha,
               candidateArtifactId: manifest.candidate?.artifactId,
-            });
+            };
+            const event = await emitEvent(
+              stored,
+              'verification.completed',
+              payload,
+            );
+            await emitAggregateEnvelope(
+              stored,
+              'verification',
+              manifest.manifestId,
+              'verification.completed',
+              payload,
+              event.eventId,
+            );
             if (manifest.verification.status === 'verified') {
               await emitEvent(stored, 'candidate.verified', {
                 manifestId: manifest.manifestId,
@@ -956,11 +1017,20 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
       });
 
       if (!result.ok) {
-        await emitEvent(current, 'publication.rejected', {
+        const payload = {
           manifestId: manifest.manifestId,
           reason: result.reason,
           detail: result.detail,
-        });
+        };
+        const event = await emitEvent(current, 'publication.rejected', payload);
+        await emitAggregateEnvelope(
+          current,
+          'publication',
+          manifest.manifestId,
+          'publication.rejected',
+          payload,
+          event.eventId,
+        );
         return result;
       }
 
@@ -972,11 +1042,20 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
         current,
         transitionTask(current.task, 'completed', current.task.version),
       );
-      await emitEvent(current, 'draft_pr.created', {
+      const payload = {
         pr: result.pr,
         auditEventId: result.auditEventId,
         manifestId: manifest.manifestId,
-      });
+      };
+      const event = await emitEvent(current, 'draft_pr.created', payload);
+      await emitAggregateEnvelope(
+        current,
+        'draft-pr',
+        result.pr.prId,
+        'draft_pr.created',
+        payload,
+        event.eventId,
+      );
       return result;
     },
 

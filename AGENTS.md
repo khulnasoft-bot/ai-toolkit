@@ -122,6 +122,13 @@ continuous intelligence until their prerequisites are in place.
   relay via `startOutboxFromEnv` when `DATABASE_URL` is set plus
   `AITK_EVENTS_WEBHOOK_URL` (optional `AITK_EVENTS_WEBHOOK_HEADERS` JSON) and/or
   `AITK_EVENTS_LOG=1`; `AITK_OUTBOX_INTERVAL_MS` tunes the poll interval.
+  Non-task aggregate fan-out: `ControlPlaneOptions.outbox` accepts a
+  `createPostgresOutbox` writer; the control plane then additionally emits
+  `verification.completed` (`aggregateType: 'verification'`/manifestId),
+  `publication.rejected` (`'publication'`/manifestId) and `draft_pr.created`
+  (`'draft-pr'`/prId) envelopes causally linked to their task events —
+  best-effort, task-aggregate events stay authoritative. `apps/api` wires
+  this automatically when `DATABASE_URL` is set.
 - Approval requests (durable human intervention): `TaskStore` persists
   `ApprovalRequest` rows (migration 0006). The control plane exposes
   `requestApproval`/`listApprovalRequests`/`getApprovalRequest`/

@@ -329,3 +329,99 @@ describe('artifacts and publication', () => {
     );
   });
 });
+
+describe('non-task aggregate outbox fan-out', () => {
+  function captureOutbox() {
+    const appended: import('@ai-toolkit/platform-contracts').EventEnvelope[] =
+      [];
+    return {
+      appended,
+      outbox: {
+        append: async (events: typeof appended) => {
+          appended.push(...events);
+        },
+      },
+    };
+  }
+
+  it('emits a verification aggregate envelope when a manifest is recorded', async () => {
+    const { appended, outbox } = captureOutbox();
+    const cp = createControlPlane({
+      store: createInMemoryTaskStore(),
+      outbox,
+    });
+    const { task } = await cp.submitTask(request);
+    await seedVerifiedCandidate(cp, task.taskId);
+
+    const agg = appended.find(e => e.aggregateType === 'verification');
+    expect(agg).toBeDefined();
+    expect(agg!.aggregateId).toBe('ver_1');
+    expect(agg!.eventType).toBe('verification.completed');
+    expect(agg!.projectId).toBe('proj_1');
+    expect(agg!.correlationId).toBe(task.taskId);
+    expect(agg!.causationId).toBeTruthy();
+    // Task-aggregate events must not leak into the generic outbox.
+    expect(appended.every(e => e.aggregateType !== 'task')).toBe(true);
+  });
+
+  it('emits draft-pr and publication aggregate envelopes on publish', async () => {
+    const { appended, outbox } = captureOutbox();
+    const cp = createControlPlane({
+      store: createInMemoryTaskStore(),
+      publisher: okPublisher,
+      repositoryPathFor: () => '/repos/svc',
+      outbox,
+    });
+    const { task } = await cp.submitTask(request);
+    await seedVerifiedCandidate(cp, task.taskId);
+    await cp.grantApproval(task.taskId, approval());
+    await cp.publish(task.taskId);
+
+    const pr = appended.find(e => e.aggregateType === 'draft-pr');
+    expect(pr).toBeDefined();
+    expect(pr!.aggregateId).toBe('pr_1');
+    expect(pr!.eventType).toBe('draft_pr.created');
+  });
+
+  it('emits a publication aggregate envelope on publisher rejection', async () => {
+    const { appended, outbox } = captureOutbox();
+    const rejecting: PublishPort = {
+      publish: async () => ({ ok: false, reason: 'manifest_expired' }),
+    };
+    const cp = createControlPlane({
+      store: createInMemoryTaskStore(),
+      publisher: rejecting,
+      repositoryPathFor: () => '/repos/svc',
+      outbox,
+    });
+    const { task } = await cp.submitTask(request);
+    await seedVerifiedCandidate(cp, task.taskId);
+    await cp.grantApproval(task.taskId, approval());
+    await cp.publish(task.taskId);
+
+    const pub = appended.find(e => e.aggregateType === 'publication');
+    expect(pub).toBeDefined();
+    expect(pub!.aggregateId).toBe('ver_1');
+    expect(pub!.eventType).toBe('publication.rejected');
+  });
+
+  it('does not fail the operation when the outbox append fails', async () => {
+    const cp = createControlPlane({
+      store: createInMemoryTaskStore(),
+      publisher: okPublisher,
+      repositoryPathFor: () => '/repos/svc',
+      outbox: {
+        append: async () => {
+          throw new Error('outbox down');
+        },
+      },
+    });
+    const { task } = await cp.submitTask(request);
+    await seedVerifiedCandidate(cp, task.taskId);
+    await cp.grantApproval(task.taskId, approval());
+
+    const result = await cp.publish(task.taskId);
+    expect(result.ok).toBe(true);
+    expect((await cp.getTask(task.taskId))?.task.status).toBe('completed');
+  });
+});

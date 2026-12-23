@@ -152,10 +152,22 @@ by `pg-outbox.test.ts` (DATABASE_URL-gated) proving a non-task
 `candidate.verified` outbox events when a `verification-manifest` artifact is
 recorded (ids-only payload; manifest content stays in the artifact).
 
-**Residual:** verification/publication services still don't emit standalone
-non-task aggregate envelopes of their own (only the control-plane-mediated
-manifest record does); broader producer wiring needs aggregate envelope
-definitions per service. Task-aggregate state changes should continue to use
+**Residual resolved:** the control plane now fans out non-task aggregate
+envelopes via `ControlPlaneOptions.outbox` (wired to `createPostgresOutbox`
+in `apps/api` when `DATABASE_URL` is set): `verification.completed` →
+`aggregateType: 'verification'` / manifestId, `publication.rejected` →
+`'publication'` / manifestId, `draft_pr.created` → `'draft-pr'` / prId —
+each causally linked (`causationId`) to its task-aggregate event and
+delivered by the same outbox relay. Fan-out is best-effort; the
+task-aggregate event remains authoritative. Covered by the
+`non-task aggregate outbox fan-out` suite in `index.test.ts`.
+
+**Remaining:** the verification/publication _services_ themselves still
+don't originate envelopes — emission is control-plane-mediated at the
+points where it records artifacts/publishes. Standalone service-level
+producers (e.g. the worker emitting `verification.started` under a
+verification aggregate) would need aggregate envelope definitions per
+service. Task-aggregate state changes should continue to use
 `TaskStore.saveWithEvents`.
 
 Refs: `services/control-plane/src/pg-outbox.ts`,
