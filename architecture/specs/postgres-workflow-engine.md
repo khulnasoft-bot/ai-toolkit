@@ -26,7 +26,7 @@ memoized completion**:
   as the next step's input.
 - A step interrupted mid-flight (process crash, lease loss) is **retried as a
   new attempt** (`attempt` increments). Step handlers must therefore be safe
-  to re-run: at-least-once execution, exactly-once *completion recording*.
+  to re-run: at-least-once execution, exactly-once _completion recording_.
 - All state transitions are single-statement conditional updates (compare-
   and-swap on status/attempt) so concurrent executors cannot double-commit a
   step.
@@ -35,7 +35,7 @@ memoized completion**:
 
 1. **Manifests are immutable.** `workflowId@version` maps to a fixed ordered
    step list. A run pins its manifest version at `start()`; it never migrates
-   mid-run. Resume after deploy uses the *stored* manifest, resolved through
+   mid-run. Resume after deploy uses the _stored_ manifest, resolved through
    the handler registry — a missing handler version fails the run closed.
 2. **Handlers are registered, not embedded.** `StepHandler` is a named,
    versioned function looked up by `(handlerId, version)` in a
@@ -45,7 +45,7 @@ memoized completion**:
    stores the resolved input snapshot for audit/debugging; the executor
    recomputes it deterministically as `output_json` of the previous step
    (first step uses `run.input_json`). Handlers must be deterministic in
-   *control flow*: same input + same external state → same step boundaries.
+   _control flow_: same input + same external state → same step boundaries.
    Side effects inside a step (model calls, tool calls, workspace writes)
    are allowed but must be internally idempotent or checkpointed — see §7.
 4. **Version skew fails closed.** If the registry lacks
@@ -174,9 +174,9 @@ export interface StepHandler<I = unknown, O = unknown> {
 
 export interface StepHandlerContext {
   runId: string;
-  stepId: string;      // task_steps.id
+  stepId: string; // task_steps.id
   stepKey: string;
-  attempt: number;     // 1-based
+  attempt: number; // 1-based
   /** Aborted on run cancellation or executor shutdown. */
   signal: AbortSignal;
   /** Cooperative deadline (epoch ms); handlers should honor it. */
@@ -363,7 +363,7 @@ No separate recovery service is required:
 ### 4.5 Cancellation
 
 - `requestCancel(runId)` sets `cancel_requested=true` (single UPDATE).
-- The driving executor checks the flag at each step boundary *and* wires an
+- The driving executor checks the flag at each step boundary _and_ wires an
   `AbortController` whose signal aborts when a poll observes the flag —
   in-flight handlers receive `ctx.signal`.
 - On abort: in-flight step attempt is marked `failed`
@@ -400,7 +400,7 @@ No separate recovery service is required:
 2. **Agent-step memoization inside the handler.** The level handler's inner
    `runStep` loop checks `agent_runs` (existing table) before invoking the
    model: a completed `agent_runs` row for `(task_step_id, role, attempt
-   scope)` replays its stored outcome instead of re-calling the model.
+scope)` replays its stored outcome instead of re-calling the model.
    This is what makes level-step retries cheap — only unfinished agent
    assignments re-execute. **Spec requirement:** `agent_runs` gains
    `idempotency_key text unique` (migration 0005 addition below) so the
@@ -431,13 +431,13 @@ No separate recovery service is required:
 
 ## 6. Retry semantics (summary)
 
-| Level | Mechanism | Default |
-|---|---|---|
-| Step attempt | `StepRetryPolicy.maxAttempts` + `backoffMs` + `retryable(err)` | 1 attempt, no retry |
-| Transient classification | handler throws `RetryableStepError` vs terminal | all errors retryable unless policy says otherwise |
-| Run lease | `claimTtlMs` heartbeat during long steps | 30s TTL, 10s heartbeat |
-| Whole-run retry | control plane re-drives `failed` tasks per task policy | unchanged (worker-level) |
-| Cancellation | `cancel_requested` + `AbortSignal` | cooperative, boundary-checked |
+| Level                    | Mechanism                                                      | Default                                           |
+| ------------------------ | -------------------------------------------------------------- | ------------------------------------------------- |
+| Step attempt             | `StepRetryPolicy.maxAttempts` + `backoffMs` + `retryable(err)` | 1 attempt, no retry                               |
+| Transient classification | handler throws `RetryableStepError` vs terminal                | all errors retryable unless policy says otherwise |
+| Run lease                | `claimTtlMs` heartbeat during long steps                       | 30s TTL, 10s heartbeat                            |
+| Whole-run retry          | control plane re-drives `failed` tasks per task policy         | unchanged (worker-level)                          |
+| Cancellation             | `cancel_requested` + `AbortSignal`                             | cooperative, boundary-checked                     |
 
 Backoff sleeps happen inside `drive` while the run lease is heartbeated —
 a sleeping executor keeps its claim, so backoff does not cause duplicate
@@ -470,18 +470,18 @@ All tests run against real Postgres (`DATABASE_URL`-gated), driving the
 engine manually via `drive()`/`claimAndDrive()` — no timers, no sleeps
 beyond explicit backoff=0 policies.
 
-| # | Scenario | Setup | Assert |
-|---|---|---|---|
-| C1 | Crash between steps | 3-step manifest; executor claims run, completes step 1, then simulate crash by abandoning the executor instance (new engine object, same DB, step/run leases expired via `now` injection or short TTL) | New executor resumes at step 2; step-1 handler call count stays 1; run completes |
-| C2 | Crash mid-step | Handler for step 2 blocks on a latch; executor thread killed (or step row manually left `running` with expired lease) | Recovery reclaims step with `attempt=2`; first attempt row remains `running` (crash evidence); handler invoked twice total; run completes |
-| C3 | Fencing/zombie | Executor A claims run; force-expire its lease; executor B claims same run (fencing_token+1) | A's next `assertCurrent`/step-commit CAS fails; A cannot write step output; B completes run |
-| C4 | Retry then succeed | Step handler throws `RetryableStepError` once, succeeds on attempt 2 (`maxAttempts: 3, backoffMs: 0`) | `task_steps.attempt=2`, two `workflow_step_attempts` rows, run `completed` |
-| C5 | Retry exhausted | Handler always throws, `maxAttempts: 2` | Step `failed`, run `failed` with `error_json`; no third attempt row |
-| C6 | Memoized replay | Step 1 completes; crash; resume | Step-1 `output_json` replayed as step-2 input; handler 1 not re-invoked (spy count) |
-| C7 | Cancellation | `requestCancel` while step 2 in-flight (handler waits on signal) | Step 2 attempt `failed`/`cancelled`, remaining steps `skipped`, run `cancelled`, signal aborted |
-| C8 | Version pinning | Run started under manifest v1; registry restarted containing only v2 handler | `drive` fails run with `handler_version_missing`; no step executes |
-| C9 | Concurrent drivers | Two engine instances call `claimAndDrive()` simultaneously on N runs | Each run claimed exactly once (`for update skip locked`); no double step commits |
-| C10 | Worker integration | `executePlan` path with pg engine + fake model | Plan levels persist as `task_steps`; killing worker mid-plan and restarting resumes without re-calling completed agent steps (agent_runs memoization) |
+| #   | Scenario            | Setup                                                                                                                                                                                                  | Assert                                                                                                                                                |
+| --- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| C1  | Crash between steps | 3-step manifest; executor claims run, completes step 1, then simulate crash by abandoning the executor instance (new engine object, same DB, step/run leases expired via `now` injection or short TTL) | New executor resumes at step 2; step-1 handler call count stays 1; run completes                                                                      |
+| C2  | Crash mid-step      | Handler for step 2 blocks on a latch; executor thread killed (or step row manually left `running` with expired lease)                                                                                  | Recovery reclaims step with `attempt=2`; first attempt row remains `running` (crash evidence); handler invoked twice total; run completes             |
+| C3  | Fencing/zombie      | Executor A claims run; force-expire its lease; executor B claims same run (fencing_token+1)                                                                                                            | A's next `assertCurrent`/step-commit CAS fails; A cannot write step output; B completes run                                                           |
+| C4  | Retry then succeed  | Step handler throws `RetryableStepError` once, succeeds on attempt 2 (`maxAttempts: 3, backoffMs: 0`)                                                                                                  | `task_steps.attempt=2`, two `workflow_step_attempts` rows, run `completed`                                                                            |
+| C5  | Retry exhausted     | Handler always throws, `maxAttempts: 2`                                                                                                                                                                | Step `failed`, run `failed` with `error_json`; no third attempt row                                                                                   |
+| C6  | Memoized replay     | Step 1 completes; crash; resume                                                                                                                                                                        | Step-1 `output_json` replayed as step-2 input; handler 1 not re-invoked (spy count)                                                                   |
+| C7  | Cancellation        | `requestCancel` while step 2 in-flight (handler waits on signal)                                                                                                                                       | Step 2 attempt `failed`/`cancelled`, remaining steps `skipped`, run `cancelled`, signal aborted                                                       |
+| C8  | Version pinning     | Run started under manifest v1; registry restarted containing only v2 handler                                                                                                                           | `drive` fails run with `handler_version_missing`; no step executes                                                                                    |
+| C9  | Concurrent drivers  | Two engine instances call `claimAndDrive()` simultaneously on N runs                                                                                                                                   | Each run claimed exactly once (`for update skip locked`); no double step commits                                                                      |
+| C10 | Worker integration  | `executePlan` path with pg engine + fake model                                                                                                                                                         | Plan levels persist as `task_steps`; killing worker mid-plan and restarting resumes without re-calling completed agent steps (agent_runs memoization) |
 
 Crash simulation technique: prefer **lease expiry via injected `now`** or
 short TTLs + real `setTimeout` over process kills — deterministic and
@@ -510,11 +510,11 @@ is included as C2b for confidence.
 
 ## 10. Delivery slices
 
-| Slice | Contents | Tests |
-|---|---|---|
-| D1 ✅ | Migration 0005 + `platform/workflow` manifest/handler/registry types | type tests, registry unit tests |
+| Slice | Contents                                                                                        | Tests                                         |
+| ----- | ----------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| D1 ✅ | Migration 0005 + `platform/workflow` manifest/handler/registry types                            | type tests, registry unit tests               |
 | D2 ✅ | `services/workflow-engine` (`@ai-toolkit/durable-workflow-engine`): store, claim, drive, cancel | C1–C9 (7 pg-gated crash-injection tests pass) |
-| D3 ✅ | Worker integration: manifest builder, `plan_level_executor`, agent_runs idempotency | worker suite + durable e2e (pg-gated) |
-| D4 ✅ | Composition: `createDurableWorkerStack` injects engine+handler+memo into the worker | composition unit test + durable e2e |
+| D3 ✅ | Worker integration: manifest builder, `plan_level_executor`, agent_runs idempotency             | worker suite + durable e2e (pg-gated)         |
+| D4 ✅ | Composition: `createDurableWorkerStack` injects engine+handler+memo into the worker             | composition unit test + durable e2e           |
 
 D1+D2 are the P0/P1 deliverable; D3–D4 complete the vertical slice.

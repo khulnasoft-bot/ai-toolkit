@@ -1,6 +1,8 @@
 import {
   createControlPlane,
   createInMemoryTaskStore,
+  createPostgresIntelligenceStores,
+  createPostgresOutbox,
   createPostgresTaskStore,
 } from '@ai-toolkit/control-plane';
 import { createApiServer } from './server';
@@ -27,11 +29,30 @@ async function main(): Promise<void> {
   // transport(s) when DATABASE_URL + AITK_EVENTS_* are set.
   const outbox = startOutboxFromEnv();
 
+  // Phase 7 intelligence stores: Postgres-backed (migration 0007) when
+  // DATABASE_URL is set, in-memory otherwise.
+  const intelligence = databaseUrl
+    ? createPostgresIntelligenceStores({ connectionString: databaseUrl })
+    : undefined;
+
+  // Generic producer outbox for non-task aggregate envelopes (verification,
+  // draft-pr, publication) — same outbox_events table the relay drains.
+  const producerOutbox = databaseUrl
+    ? createPostgresOutbox({ connectionString: databaseUrl })
+    : undefined;
+
   const controlPlane = createControlPlane({
     store,
     producer: { service: 'api', identity: `api-${process.pid}` },
     publisher: publication?.publisher,
     repositoryPathFor: publication?.repositoryPathFor,
+    outbox: producerOutbox,
+    intelligence: intelligence
+      ? {
+          recommendations: intelligence.recommendations,
+          memories: intelligence.memories,
+        }
+      : undefined,
   });
 
   const server = createApiServer({ controlPlane, token });

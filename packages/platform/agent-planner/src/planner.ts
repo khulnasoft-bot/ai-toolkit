@@ -1,6 +1,6 @@
 import { createId } from '@ai-toolkit/platform-contracts';
 import type { TaskSpec } from '@ai-toolkit/platform-contracts';
-import type { AgentRole, PlanGraph, PlanStep } from './types';
+import type { AgentRole, PlanContext, PlanGraph, PlanStep } from './types';
 import { validatePlan } from './validate';
 
 export interface PlannerOptions {
@@ -59,10 +59,24 @@ export function createHeuristicPlanner(overrides: PlannerOptions = {}) {
   });
 
   return {
-    plan(task: TaskSpec): PlanGraph {
+    plan(task: TaskSpec, context?: PlanContext): PlanGraph {
       const ac = task.acceptanceCriteria
         .map(c => `- ${c.description}`)
         .join('\n');
+      // Repair-cycle evidence: failed checks and reviewer findings from
+      // the previous candidate are fed to the implementer explicitly.
+      const repairNotes = [
+        ...(context?.failedChecks?.length
+          ? [
+              `Verification checks that failed on the previous candidate: ${context.failedChecks.join(', ')}`,
+            ]
+          : []),
+        ...(context?.reviewFindings?.length
+          ? [
+              `Reviewer findings on the previous candidate:\n${context.reviewFindings.map(f => `- ${f}`).join('\n')}`,
+            ]
+          : []),
+      ].join('\n');
       const steps: PlanStep[] = [
         step(
           'step_analyst',
@@ -89,7 +103,7 @@ export function createHeuristicPlanner(overrides: PlannerOptions = {}) {
           'implement',
           'implementer',
           'Implement the change',
-          `Implement the objective: ${task.objective}\n\nAcceptance criteria:\n${ac}\n\nFollow the design from the previous step. Make the change inside the workspace only.`,
+          `Implement the objective: ${task.objective}\n\nAcceptance criteria:\n${ac}\n\nFollow the design from the previous step. Make the change inside the workspace only.${repairNotes ? `\n\n${repairNotes}` : ''}`,
           [...opts.readCapabilities, ...opts.writeCapabilities],
           ['step_design'],
         ),
@@ -107,7 +121,7 @@ export function createHeuristicPlanner(overrides: PlannerOptions = {}) {
           'review',
           'security-reviewer',
           'Security review',
-          `Review the candidate diff for security risks (injection, secrets, unsafe execution, path escapes) relative to: ${task.objective}. Report findings with severity and evidence. Do not modify files.`,
+          `Review the candidate diff for security risks (injection, secrets, unsafe execution, path escapes) relative to: ${task.objective}. Report findings with severity and evidence. Do not modify files. End your response with a JSON object: {"verdict":"approve"|"request_changes"|"comment","summary":"...","findings":[{"severity":"info|low|medium|high|critical","message":"...","path":"optional"}]}`,
           opts.readCapabilities,
           ['step_test'],
           READ_ONLY,
@@ -117,7 +131,7 @@ export function createHeuristicPlanner(overrides: PlannerOptions = {}) {
           'review',
           'independent-reviewer',
           'Independent code review',
-          `Independently review the diff for correctness, regressions and test coverage relative to: ${task.objective}\n\nAcceptance criteria:\n${ac}\n\nDo not modify files; produce review comments and a disposition.`,
+          `Independently review the diff for correctness, regressions and test coverage relative to: ${task.objective}\n\nAcceptance criteria:\n${ac}\n\nDo not modify files; produce review comments and a disposition. End your response with a JSON object: {"verdict":"approve"|"request_changes"|"comment","summary":"...","findings":[{"severity":"info|low|medium|high|critical","message":"...","path":"optional"}]}`,
           opts.readCapabilities,
           ['step_test'],
           READ_ONLY,

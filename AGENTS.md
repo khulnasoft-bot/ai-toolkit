@@ -122,6 +122,13 @@ continuous intelligence until their prerequisites are in place.
   relay via `startOutboxFromEnv` when `DATABASE_URL` is set plus
   `AITK_EVENTS_WEBHOOK_URL` (optional `AITK_EVENTS_WEBHOOK_HEADERS` JSON) and/or
   `AITK_EVENTS_LOG=1`; `AITK_OUTBOX_INTERVAL_MS` tunes the poll interval.
+  Non-task aggregate fan-out: `ControlPlaneOptions.outbox` accepts a
+  `createPostgresOutbox` writer; the control plane then additionally emits
+  `verification.completed` (`aggregateType: 'verification'`/manifestId),
+  `publication.rejected` (`'publication'`/manifestId) and `draft_pr.created`
+  (`'draft-pr'`/prId) envelopes causally linked to their task events —
+  best-effort, task-aggregate events stay authoritative. `apps/api` wires
+  this automatically when `DATABASE_URL` is set.
 - Approval requests (durable human intervention): `TaskStore` persists
   `ApprovalRequest` rows (migration 0006). The control plane exposes
   `requestApproval`/`listApprovalRequests`/`getApprovalRequest`/
@@ -132,7 +139,9 @@ continuous intelligence until their prerequisites are in place.
   `POST/GET /v1/tasks/:id/approval-requests`,
   `GET /v1/approval-requests?status=&taskId=`,
   `POST /v1/approval-requests/:id/decision`. CLI: `aitk approvals list|decide`,
-  `aitk task request-approval`.
+  `aitk task request-approval`. Phase 7 surfaces have CLI parity too:
+  `aitk metrics|audit --project`, `aitk recommendations list|decide`,
+  `aitk memories list|revalidate|retract`.
 - `services/control-plane` Postgres integration tests run only when `DATABASE_URL`
   is set: `DATABASE_URL=postgres://aitk:aitk@localhost:5432/aitk pnpm --filter @ai-toolkit/control-plane test`.
 - `services/workflow-engine` (`@ai-toolkit/durable-workflow-engine`) is the
@@ -177,7 +186,88 @@ continuous intelligence until their prerequisites are in place.
   `AITK_VERIFICATION_CHECKS` JSON. The poller claims `submitted` plus resumable
   intermediate states (`validating`…`needs_changes`); `runTask` resumes from
   the task's current phase and reuses surviving workspaces
-  (`WorkspaceSpec.reuseExisting`).
+  (`WorkspaceSpec.reuseExisting`). Capability scheduling:
+  `AITK_WORKER_CAPABILITIES` (comma-separated) restricts the poller to tasks
+  whose `requiredCapabilities` it can serve; unset = claim all.
+- Remote cache: `packages/platform/object-store/src/cache.ts` provides a
+  content-addressed `RemoteCache` over `ObjectStore` — keys include tenant
+  scope, toolchain fingerprint, and input hashes; sha256 integrity envelopes
+  treat corrupted/tampered entries as misses (fail closed).
+  `createObjectStoreFromEnv` (`env-store.ts`) selects fs (`AITK_OBJECT_STORE=fs`,
+  `AITK_OBJECT_STORE_ROOT`) or S3/MinIO (`AITK_OBJECT_STORE=s3` + `AITK_S3_*`).
+  `apps/worker` enables verification-check caching with
+  `AITK_VERIFICATION_CACHE=1` + a configured object store: `CommandCheck`s
+  marked `cacheable: true` memoize `{status, exitCode}` keyed on the exact
+  candidate tree sha + command + tool identity + policy version, scoped per
+  `task.projectId`. Benchmark: `pnpm bench:verification-cache`
+  (`scripts/bench-verification-cache.mjs`) runs the real
+  service+RemoteCache path against a simulated-latency workspace and
+  reports hit rate / wall-time saved across cold/warm/changed/tenant
+  scenarios (requires verification-service + object-store dist builds).
+- Engineering intelligence (Phase 7 substrate): `packages/platform/intelligence`
+  (`@ai-toolkit/platform-intelligence`) derives evidence-linked
+  `EngineeringRecommendation`s from a `RepoIndex` (`deriveRecommendations` —
+  missing test coverage, oversized files, unresolved relative imports,
+  unused deps; every rec carries `sourceRevision` + `EvidenceRef`s).
+  `createRecommendationStore` upserts by `dedupeKey` and preserves
+  dismiss/act dispositions across re-derivation; `createMemoryStore` +
+  `memoryIsStale` implement provenance-aware project memories with
+  `until-revision-change`/`ttl`/`manual` revalidation. Persistence:
+  migration `0007_intelligence.sql` (`project_memories`,
+  `project_recommendations`) + `createPostgresIntelligenceStores`
+  (control-plane, DATABASE*URL-gated tests in `pg-intelligence.test.ts`);
+  `ControlPlaneOptions.intelligence` injects the stores (in-memory
+  defaults). API: `GET/POST /v1/recommendations`,
+  `POST /v1/recommendations/:id/decision`, `GET/POST /v1/memories`,
+  `POST /v1/memories/:id/revalidate|retract`. `apps/scanner`
+  (`@ai-toolkit/scanner`) is the scheduled scan runner:
+  `AITK_SCAN_REPOS` (JSON `[{repositoryId,url,projectId?,ref?}]`),
+  `AITK_SCAN_INTERVAL_MS` (default 1h), `AITK_SCAN_ONCE=1` for a single
+  pass. Each tick resolves the ref via `git ls-remote`
+  (`RepositoryIndexer.resolveRemoteHead`), indexes the pinned snapshot via
+  `indexRemote`, runs `deriveRecommendations`, and upserts through the
+  control plane (Postgres stores when `DATABASE_URL` is set; snapshot
+  tarballs cached via `AITK_OBJECT_STORE*`/`AITK*S3*\*`). Per-repo failures
+are isolated in the scan report. Productivity metrics:
+`ControlPlane.getProjectMetrics(projectId)`/`GET /v1/metrics?projectId=`
+compute longitudinal measures (durations, repair cycles, verification
+pass rate, publication rate) from the domain-event log — methodology is
+documented in the payload (`services/control-plane/src/metrics.ts`) and
+surfaced in the console's Insights panel. Dependency/security watch:
+`PackageNode.dependencyVersions` records declared ranges; the scanner
+queries OSV (`apps/scanner/src/osv.ts`, `AITK_OSV_ENDPOINT`, disable
+with `AITK_SCAN_SECURITY_WATCH=0`) per declared dep and
+`deriveSecurityRecommendations`emits`security-advisory`recs (new`RecommendationKind`, per-dep dedupe key, severity-aware confidence).
+Architecture drift: `deriveArchitectureDrift`/`deriveDriftRecommendations`
+(`platform-intelligence/src/drift.ts`) diffs consecutive `RepoIndex`snapshots — package add/remove, dependency-edge add/remove, exported
+symbol add/remove, and new internal dependency cycles — and emits`architecture-drift`recommendations. The scanner keeps a`previousIndexes` baseline map (`ScanDeps.previousIndexes`; `createScanner`supplies one by default) so each interval tick diffs against the prior
+scan;`ScanReport.drift` counts drift-derived recs.
+- Developer console (Phase 6): `apps/console` (`@ai-toolkit/console`) is a
+  zero-dependency workbench — serves a single-page UI (tasks, plan, events,
+  pending approvals with bound-candidate detail, project audit feed) and
+  proxies `/v1/*` + `/healthz` to the API so the browser needs no CORS and
+  the token stays server-side. Env: `AITK_CONSOLE_PORT` (default 8080),
+  `AITK_API_URL` (default `http://127.0.0.1:8787`), `AITK_API_TOKEN`.
+  Approval detail comes from `GET /v1/approval-requests/:id` (request +
+  candidate summary); audit feed from `GET /v1/audit?projectId=`. The UI
+  also surfaces Phase 7 intelligence: a Recommendations panel (evidence,
+  dismiss/act decisions) and a Memories panel (revalidate/retract).
+- Multi-agent evidence (Phase 4 slice): plan steps get typed
+  `PlanStepAgentInput` (objective + truncated `upstream` dependency
+  outcomes) from `@ai-toolkit/platform-agent-planner` `role-contracts`.
+  `parallelSafe` is restricted to read-only roles in `validatePlan` and
+  clamped in `normalizeModelPlan`. After verification the worker records
+  `agent-runs` + `agent-review` artifacts bound to `candidateTreeSha`;
+  `controlPlane.publish` rejects plans containing review steps unless an
+  approving `ReviewDisposition` from a reviewer role exists for that exact
+  candidate (`IndependentReviewError` → HTTP 409). Steps may pin
+  `PlanStep.modelRef` or be routed per role via
+  `WorkerDeps.roleRouteHints`; `PlanStep.budget` overrides merge over
+  worker defaults while task-level deadline/cost caps still bind, and the
+  resolved `modelRef` is recorded in `agent-runs` evidence. Repair-cycle
+  replans receive a `PlanContext` (`repairCycle`, `reviewFindings`,
+  `failedChecks`) built from reviewer dispositions and non-passed
+  verification checks — recovered from artifacts/memo on resume.
 - Known platform gaps are tracked in `architecture/OPEN-ISSUES.md` (crash-resume
   of intermediate task states, live eval baseline, MinIO verification, C10
   process-crash test, general outbox). GitHub issues are disabled on the
