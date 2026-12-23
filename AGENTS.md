@@ -192,7 +192,11 @@ continuous intelligence until their prerequisites are in place.
   `AITK_VERIFICATION_CACHE=1` + a configured object store: `CommandCheck`s
   marked `cacheable: true` memoize `{status, exitCode}` keyed on the exact
   candidate tree sha + command + tool identity + policy version, scoped per
-  `task.projectId`.
+  `task.projectId`. Benchmark: `pnpm bench:verification-cache`
+  (`scripts/bench-verification-cache.mjs`) runs the real
+  service+RemoteCache path against a simulated-latency workspace and
+  reports hit rate / wall-time saved across cold/warm/changed/tenant
+  scenarios (requires verification-service + object-store dist builds).
 - Engineering intelligence (Phase 7 substrate): `packages/platform/intelligence`
   (`@ai-toolkit/platform-intelligence`) derives evidence-linked
   `EngineeringRecommendation`s from a `RepoIndex` (`deriveRecommendations` —
