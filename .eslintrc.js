@@ -8,6 +8,18 @@ const nodeBuiltinSpecifiers = builtinModules.filter(
 
 module.exports = {
   root: true,
+  // Build outputs and generated artifacts are never linted. These patterns
+  // are relative to the repo root and cover every workspace package, since
+  // package lint scripts glob "./**/*.ts*" from their own directory.
+  ignorePatterns: [
+    '**/dist/**',
+    '**/*.tsbuildinfo',
+    '**/.next/**',
+    '**/.nuxt/**',
+    '**/.svelte-kit/**',
+    '**/.vinxi/**',
+    '**/coverage/**',
+  ],
   // This tells ESLint to load the config from the package `eslint-config-khulnasoft-ai`
   extends: ['khulnasoft-ai'],
   overrides: [
