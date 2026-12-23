@@ -224,7 +224,9 @@ continuous intelligence until their prerequisites are in place.
   the token stays server-side. Env: `AITK_CONSOLE_PORT` (default 8080),
   `AITK_API_URL` (default `http://127.0.0.1:8787`), `AITK_API_TOKEN`.
   Approval detail comes from `GET /v1/approval-requests/:id` (request +
-  candidate summary); audit feed from `GET /v1/audit?projectId=`.
+  candidate summary); audit feed from `GET /v1/audit?projectId=`. The UI
+  also surfaces Phase 7 intelligence: a Recommendations panel (evidence,
+  dismiss/act decisions) and a Memories panel (revalidate/retract).
 - Multi-agent evidence (Phase 4 slice): plan steps get typed
   `PlanStepAgentInput` (objective + truncated `upstream` dependency
   outcomes) from `@ai-toolkit/platform-agent-planner` `role-contracts`.

@@ -60,6 +60,8 @@ export const CONSOLE_PAGE = `<!doctype html>
     <h2>Tasks</h2><div id="tasks"></div>
     <h2>Pending approvals</h2><div id="approvals"></div>
     <h2>Audit</h2><div id="audit"></div>
+    <h2>Recommendations</h2><div id="recs"></div>
+    <h2>Memories</h2><div id="memories"></div>
   </nav>
   <section id="detail"><p class="muted">Select a task or approval request.</p></section>
 </main>
@@ -112,6 +114,131 @@ async function loadAudit() {
     '<div class="item"><span class="muted">' + esc(e.occurredAt.slice(11, 19)) + '</span> ' +
     '<span class="id">' + esc(e.eventType) + '</span> ' +
     '<div class="muted">' + esc(short(e.aggregateId)) + '</div></div>').join('');
+}
+
+async function loadRecs() {
+  const qs = projectId ? '?projectId=' + encodeURIComponent(projectId) : '';
+  const { recommendations } = await api('/v1/recommendations' + qs);
+  $('#recs').innerHTML = recommendations.length ? recommendations.map(r =>
+    '<div class="item" data-rec="' + esc(r.recommendationId) + '">' +
+    '<span class="id">' + esc(r.kind) + '</span>' + badge(r.status) +
+    '<div class="muted">' + esc((r.title || '').slice(0, 60)) + '</div></div>').join('')
+    : '<div class="item muted">none</div>';
+  document.querySelectorAll('#recs .item[data-rec]').forEach(el =>
+    el.onclick = () => selectRec(el.dataset.rec));
+}
+
+async function loadMemories() {
+  if (!projectId) { $('#memories').innerHTML = '<div class="item muted">set project id</div>'; return; }
+  const { memories } = await api('/v1/memories?projectId=' + encodeURIComponent(projectId));
+  $('#memories').innerHTML = memories.length ? memories.map(m =>
+    '<div class="item" data-mem="' + esc(m.memoryId) + '">' +
+    '<span class="id">' + esc(m.kind) + '</span>' + badge(m.status) +
+    '<div class="muted">' + esc((m.content || '').slice(0, 60)) + '</div></div>').join('')
+    : '<div class="item muted">none</div>';
+  document.querySelectorAll('#memories .item[data-mem]').forEach(el =>
+    el.onclick = () => selectMemory(el.dataset.mem));
+}
+
+async function selectRec(recommendationId) {
+  const d = $('#detail');
+  d.innerHTML = '<p class="muted">loading…</p>';
+  try {
+    const qs = projectId ? '?projectId=' + encodeURIComponent(projectId) : '';
+    const { recommendations } = await api('/v1/recommendations' + qs);
+    const r = recommendations.find(x => x.recommendationId === recommendationId);
+    if (!r) throw new Error('recommendation not found');
+    const ev = (r.evidence || []).map(e =>
+      '<tr><td>' + esc(e.kind) + '</td><td>' + esc(e.path || e.name || '') + '</td><td class="muted">' +
+      esc(e.detail || short(e.contentHash)) + '</td></tr>').join('');
+    d.innerHTML =
+      '<div class="card"><dl class="kv">' +
+      '<dt>kind</dt><dd>' + badge(r.kind) + ' ' + esc(r.confidence) + '</dd>' +
+      '<dt>title</dt><dd>' + esc(r.title) + '</dd>' +
+      '<dt>rationale</dt><dd>' + esc(r.rationale) + '</dd>' +
+      '<dt>repository</dt><dd>' + esc(r.repositoryId) + '</dd>' +
+      '<dt>source revision</dt><dd>' + esc(short(r.sourceRevision)) + '</dd>' +
+      '<dt>status</dt><dd>' + badge(r.status) + (r.decidedBy ? ' by ' + esc(r.decidedBy) : '') + '</dd>' +
+      '</dl>' +
+      (ev ? '<h2>Evidence</h2><table><tr><th>kind</th><th>ref</th><th>detail</th></tr>' + ev + '</table>' : '') +
+      (r.status === 'open'
+        ? '<div class="row" style="margin-top:14px"><button id="rec-act">Mark acted</button>' +
+          '<button id="rec-dismiss" class="danger">Dismiss</button>' +
+          '<span class="muted" id="rec-status"></span></div>'
+        : '') + '</div>';
+    if (r.status === 'open') {
+      $('#rec-act').onclick = () => recDecision(r.recommendationId, 'acted');
+      $('#rec-dismiss').onclick = () => recDecision(r.recommendationId, 'dismissed');
+    }
+  } catch (e) {
+    d.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+  }
+}
+
+async function recDecision(recommendationId, status) {
+  const who = prompt('Decide as (principal):', 'console-user');
+  if (!who) return;
+  const reason = prompt('Reason (optional):', '');
+  try {
+    await api('/v1/recommendations/' + encodeURIComponent(recommendationId) + '/decision', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status, decidedBy: who, reason: reason || undefined }),
+    });
+    await loadRecs();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function selectMemory(memoryId) {
+  const d = $('#detail');
+  d.innerHTML = '<p class="muted">loading…</p>';
+  try {
+    const { memories } = await api('/v1/memories?projectId=' + encodeURIComponent(projectId));
+    const m = memories.find(x => x.memoryId === memoryId);
+    if (!m) throw new Error('memory not found');
+    d.innerHTML =
+      '<div class="card"><dl class="kv">' +
+      '<dt>kind</dt><dd>' + esc(m.kind) + '</dd>' +
+      '<dt>status</dt><dd>' + badge(m.status) + '</dd>' +
+      '<dt>content</dt><dd>' + esc(m.content) + '</dd>' +
+      '<dt>source</dt><dd>' + esc(m.provenance.sourcePath || '—') + ' @ ' + esc(short(m.provenance.sourceRevision)) + '</dd>' +
+      '<dt>policy</dt><dd>' + esc(m.revalidation.policy.type) + '</dd>' +
+      '<dt>last validated</dt><dd>' + esc(m.revalidation.lastValidatedAt || 'never') + '</dd>' +
+      (m.retractionReason ? '<dt>retraction</dt><dd>' + esc(m.retractionReason) + '</dd>' : '') +
+      '</dl>' +
+      (m.status !== 'retracted'
+        ? '<div class="row" style="margin-top:14px">' +
+          '<button id="mem-reval">Revalidate</button>' +
+          '<button id="mem-retract" class="danger">Retract</button></div>'
+        : '') + '</div>';
+    const rev = $('#mem-reval');
+    if (rev) rev.onclick = async () => {
+      const revision = prompt('Validated against revision:', m.provenance.sourceRevision);
+      if (!revision) return;
+      try {
+        await api('/v1/memories/' + encodeURIComponent(m.memoryId) + '/revalidate', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ revision }),
+        });
+        await loadMemories();
+      } catch (e) { alert(e.message); }
+    };
+    const ret = $('#mem-retract');
+    if (ret) ret.onclick = async () => {
+      const reason = prompt('Retract reason:', '');
+      try {
+        await api('/v1/memories/' + encodeURIComponent(m.memoryId) + '/retract', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ reason: reason || undefined }),
+        });
+        await loadMemories();
+      } catch (e) { alert(e.message); }
+    };
+  } catch (e) {
+    d.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+  }
 }
 
 async function selectTask(taskId) {
@@ -194,7 +321,7 @@ async function decide(requestId, decision) {
 async function refresh() {
   $('#status').textContent = '';
   try {
-    await Promise.all([loadTasks(), loadApprovals(), loadAudit()]);
+    await Promise.all([loadTasks(), loadApprovals(), loadAudit(), loadRecs(), loadMemories()]);
     if (selectedTask) await selectTask(selectedTask);
   } catch (e) {
     $('#status').innerHTML = '<span class="err">' + esc(e.message) + '</span>';
