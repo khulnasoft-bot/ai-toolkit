@@ -17,6 +17,12 @@ Usage:
   aitk approvals show <request-id> [--json]
   aitk approvals decide <request-id> --by <principal> [--reject] [--reason <text>] [--expires <iso>] [--json]
   aitk audit --project <id> [--limit <n>] [--json]
+  aitk metrics --project <id> [--json]
+  aitk recommendations list [--project <id>] [--repo <id>] [--status <s>] [--kind <k>] [--json]
+  aitk recommendations decide <id> --by <principal> (--acted|--dismissed) [--reason <text>] [--json]
+  aitk memories list --project <id> [--status <s>] [--json]
+  aitk memories revalidate <id> --revision <sha> [--json]
+  aitk memories retract <id> [--reason <text>] [--json]
   aitk plan create <task-id> [--json]
   aitk plan show <task-id> [--json]
 `;
@@ -107,7 +113,11 @@ async function main(): Promise<number> {
   const argv = process.argv.slice(2);
   const [command, sub] = argv;
   const rest = argv.slice(
-    command === 'task' || command === 'plan' || command === 'approvals' ? 2 : 1,
+    ['task', 'plan', 'approvals', 'recommendations', 'memories'].includes(
+      command ?? '',
+    )
+      ? 2
+      : 1,
   );
   const { flags, positional } = parseArgs(rest);
   const json = flags.has('json');
@@ -312,6 +322,91 @@ async function main(): Promise<number> {
     const { data } = await api('GET', `/v1/audit?${params.toString()}`);
     out(json, data);
     return 0;
+  }
+
+  if (command === 'metrics') {
+    const projectId = requireFlag(flags, 'project');
+    const { data } = await api(
+      'GET',
+      `/v1/metrics?projectId=${encodeURIComponent(projectId)}`,
+    );
+    out(json, data);
+    return 0;
+  }
+
+  if (command === 'recommendations') {
+    if (sub === 'list') {
+      const params = new URLSearchParams();
+      for (const [flag, param] of [
+        ['project', 'projectId'],
+        ['repo', 'repositoryId'],
+        ['status', 'status'],
+        ['kind', 'kind'],
+      ] as const) {
+        if (flags.get(flag)) params.set(param, flags.get(flag)!);
+      }
+      const qs = params.toString();
+      const { data } = await api(
+        'GET',
+        `/v1/recommendations${qs ? `?${qs}` : ''}`,
+      );
+      out(json, data);
+      return 0;
+    }
+    if (sub === 'decide') {
+      const id = positional[0];
+      if (!id) throw new Error('recommendation id required');
+      const status = flags.has('acted')
+        ? 'acted'
+        : flags.has('dismissed')
+          ? 'dismissed'
+          : undefined;
+      if (!status) throw new Error('pass --acted or --dismissed');
+      const { data } = await api(
+        'POST',
+        `/v1/recommendations/${encodeURIComponent(id)}/decision`,
+        {
+          status,
+          decidedBy: requireFlag(flags, 'by'),
+          reason: flags.get('reason'),
+        },
+      );
+      out(json, data);
+      return 0;
+    }
+    throw new Error(`unknown recommendations subcommand: ${sub ?? '(none)'}`);
+  }
+
+  if (command === 'memories') {
+    if (sub === 'list') {
+      const params = new URLSearchParams();
+      params.set('projectId', requireFlag(flags, 'project'));
+      if (flags.get('status')) params.set('status', flags.get('status')!);
+      const { data } = await api('GET', `/v1/memories?${params.toString()}`);
+      out(json, data);
+      return 0;
+    }
+    const id = positional[0];
+    if (!id) throw new Error('memory id required');
+    if (sub === 'revalidate') {
+      const { data } = await api(
+        'POST',
+        `/v1/memories/${encodeURIComponent(id)}/revalidate`,
+        { revision: requireFlag(flags, 'revision') },
+      );
+      out(json, data);
+      return 0;
+    }
+    if (sub === 'retract') {
+      const { data } = await api(
+        'POST',
+        `/v1/memories/${encodeURIComponent(id)}/retract`,
+        { reason: flags.get('reason') },
+      );
+      out(json, data);
+      return 0;
+    }
+    throw new Error(`unknown memories subcommand: ${sub ?? '(none)'}`);
   }
 
   if (command === 'plan') {

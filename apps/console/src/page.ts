@@ -64,6 +64,7 @@ export const CONSOLE_PAGE = `<!doctype html>
     <h2>Memories</h2><div id="memories"></div>
     <h2>Insights</h2>
     <div class="item" id="metrics-link">Productivity metrics</div>
+    <div class="item" id="new-task-link">+ New task</div>
   </nav>
   <section id="detail"><p class="muted">Select a task or approval request.</p></section>
 </main>
@@ -271,6 +272,56 @@ async function showMetrics() {
   }
 }
 
+function showNewTaskForm() {
+  const d = $('#detail');
+  d.innerHTML =
+    '<div class="card"><h2>Submit task</h2>' +
+    '<div class="kv">' +
+    '<dt>project</dt><dd><input id="f-project" value="' + esc(projectId) + '" size="30"></dd>' +
+    '<dt>repository id</dt><dd><input id="f-repo" placeholder="repo_…" size="30"></dd>' +
+    '<dt>owner / name</dt><dd><input id="f-owner" placeholder="owner" size="14"> / <input id="f-name" placeholder="repo" size="14"></dd>' +
+    '<dt>base sha</dt><dd><input id="f-sha" placeholder="40-hex commit" size="46"></dd>' +
+    '<dt>objective</dt><dd><textarea id="f-objective" rows="3" style="width:100%" placeholder="What should the agent do?"></textarea></dd>' +
+    '<dt>acceptance</dt><dd><input id="f-accept" placeholder="criterion description" size="46"></dd>' +
+    '</div>' +
+    '<div class="row" style="margin-top:12px"><button id="f-submit">Submit</button>' +
+    '<span class="muted" id="f-status"></span></div></div>';
+  $('#f-submit').onclick = async () => {
+    const body = {
+      schemaVersion: '1.0',
+      projectId: $('#f-project').value.trim(),
+      repository: {
+        repositoryId: $('#f-repo').value.trim(),
+        provider: 'github',
+        owner: $('#f-owner').value.trim(),
+        name: $('#f-name').value.trim(),
+        baseSha: $('#f-sha').value.trim(),
+      },
+      objective: $('#f-objective').value.trim(),
+      acceptanceCriteria: [{
+        id: 'AC-001',
+        description: $('#f-accept').value.trim() || 'Objective is satisfied',
+        verification: 'manual',
+      }],
+    };
+    try {
+      const res = await api('/v1/tasks', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      $('#f-status').innerHTML = '<span style="color:#3fb950">submitted ' +
+        esc(res.task?.taskId || '') + '</span>';
+      projectId = body.projectId;
+      localStorage.setItem('aitk.project', projectId);
+      $('#project').value = projectId;
+      await loadTasks();
+    } catch (e) {
+      $('#f-status').innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+    }
+  };
+}
+
 async function selectTask(taskId) {
   selectedTask = taskId;
   document.querySelectorAll('#tasks .item').forEach(el =>
@@ -365,6 +416,7 @@ $('#load').onclick = () => {
 };
 $('#project').value = projectId;
 $('#metrics-link').onclick = showMetrics;
+$('#new-task-link').onclick = showNewTaskForm;
 refresh();
 setInterval(refresh, 5000);
 </script>

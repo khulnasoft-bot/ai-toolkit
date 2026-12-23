@@ -132,7 +132,9 @@ continuous intelligence until their prerequisites are in place.
   `POST/GET /v1/tasks/:id/approval-requests`,
   `GET /v1/approval-requests?status=&taskId=`,
   `POST /v1/approval-requests/:id/decision`. CLI: `aitk approvals list|decide`,
-  `aitk task request-approval`.
+  `aitk task request-approval`. Phase 7 surfaces have CLI parity too:
+  `aitk metrics|audit --project`, `aitk recommendations list|decide`,
+  `aitk memories list|revalidate|retract`.
 - `services/control-plane` Postgres integration tests run only when `DATABASE_URL`
   is set: `DATABASE_URL=postgres://aitk:aitk@localhost:5432/aitk pnpm --filter @ai-toolkit/control-plane test`.
 - `services/workflow-engine` (`@ai-toolkit/durable-workflow-engine`) is the
