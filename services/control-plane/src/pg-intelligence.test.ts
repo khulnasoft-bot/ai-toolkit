@@ -27,6 +27,7 @@ suite('pg intelligence stores', () => {
       evidence: [{ kind: 'file' as const, path: 'src/x.ts' }],
       confidence: 'high' as const,
       sourceRevision: 'rev_a',
+      status: 'open' as const,
     };
 
     const runId = Date.now();
