@@ -569,6 +569,18 @@ export function createApiServer(options: ApiServerOptions): Server {
         }
 
         if (req.method === 'GET' && sub === 'artifacts') {
+          // GET /v1/tasks/:id/artifacts/:artifactId
+          const artifactMatch = path.match(
+            /^\/v1\/tasks\/[^/]+\/artifacts\/([^/]+)$/,
+          );
+          if (artifactMatch) {
+            const artifactId = decodeURIComponent(artifactMatch[1]);
+            const artifact = await controlPlane.getArtifact(taskId, artifactId);
+            if (!artifact) {
+              return sendError(res, 404, 'not_found', 'artifact not found');
+            }
+            return send(res, 200, { artifact });
+          }
           const artifacts = await controlPlane.listArtifacts(taskId);
           return send(res, 200, { artifacts });
         }

@@ -755,6 +755,11 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
       return store.listArtifacts(taskId);
     },
 
+    async getArtifact(taskId, artifactId) {
+      if (!(await store.get(taskId))) throw new TaskNotFoundError(taskId);
+      return store.getArtifact(taskId, artifactId);
+    },
+
     async grantApproval(taskId, approval) {
       const stored = await store.get(taskId);
       if (!stored) throw new TaskNotFoundError(taskId);
