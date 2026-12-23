@@ -45,7 +45,13 @@ function workspace(execCalls: string[], treeSha = 'tree_1'): WorkspacePort {
     root: '/tmp/ws',
     async exec(command: string) {
       execCalls.push(command);
-      return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
+      return {
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        durationMs: 0,
+        timedOut: false,
+      };
     },
     async readFile() {
       return '';
@@ -57,9 +63,11 @@ function workspace(execCalls: string[], treeSha = 'tree_1'): WorkspacePort {
     async applyPatch() {},
     async candidateIdentity() {
       return {
+        baseSha: 'base',
         patchSha256: 'p',
         treeSha,
         changedPaths: ['a.txt'],
+        patch: '',
       };
     },
     async destroy() {},
