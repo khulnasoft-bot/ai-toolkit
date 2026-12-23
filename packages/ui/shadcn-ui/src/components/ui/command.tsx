@@ -31,12 +31,9 @@ function Command({ className, children, ...props }: CommandProps) {
     ),
     ...props,
   };
-  const CommandComponent = CommandPrimitive as unknown as React.ComponentType<any>;
-  return React.createElement(
-    CommandComponent,
-    commandProps,
-    children,
-  );
+  const CommandComponent =
+    CommandPrimitive as unknown as React.ComponentType<any>;
+  return React.createElement(CommandComponent, commandProps, children);
 }
 
 function CommandDialog({
