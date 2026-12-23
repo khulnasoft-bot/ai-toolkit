@@ -313,6 +313,22 @@ export function createApiServer(options: ApiServerOptions): Server {
         return send(res, 200, { events });
       }
 
+      // GET /v1/metrics?projectId=... — Phase 7 productivity metrics over
+      // the project's domain-event log (methodology documented in payload).
+      if (req.method === 'GET' && path === '/v1/metrics') {
+        const projectId = url.searchParams.get('projectId');
+        if (!projectId) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'projectId query parameter is required',
+          );
+        }
+        const metrics = await controlPlane.getProjectMetrics(projectId);
+        return send(res, 200, { metrics });
+      }
+
       // --- Phase 7: engineering intelligence -------------------------
 
       // GET /v1/recommendations?repositoryId=&projectId=&status=&kind=

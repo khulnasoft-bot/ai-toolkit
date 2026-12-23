@@ -442,6 +442,39 @@ describe('audit API', () => {
   });
 });
 
+describe('metrics API', () => {
+  it('returns project-scoped productivity metrics', async () => {
+    const { controlPlane, url } = await startApi();
+    const { task: t1 } = await controlPlane.submitTask(request);
+    await controlPlane.submitTask({ ...request, projectId: 'proj_other' });
+    await controlPlane.transition(t1.taskId, 'cancelled');
+
+    const res = await fetch(`${url}/v1/metrics?projectId=proj_1`);
+    expect(res.status).toBe(200);
+    const { metrics } = (await res.json()) as {
+      metrics: {
+        projectId: string;
+        tasks: number;
+        terminalTasks: number;
+        byStatus: Record<string, number>;
+        methodology: string;
+        perTask: { taskId: string; status: string }[];
+      };
+    };
+    expect(metrics.projectId).toBe('proj_1');
+    expect(metrics.tasks).toBe(1);
+    expect(metrics.terminalTasks).toBe(1);
+    expect(metrics.byStatus).toEqual({ cancelled: 1 });
+    expect(metrics.perTask[0]!.taskId).toBe(t1.taskId);
+    expect(metrics.methodology).toContain('domain-event');
+  });
+
+  it('requires projectId', async () => {
+    const { url } = await startApi();
+    expect((await fetch(`${url}/v1/metrics`)).status).toBe(400);
+  });
+});
+
 describe('intelligence API', () => {
   const recBody = {
     recommendationId: 'rec_1',

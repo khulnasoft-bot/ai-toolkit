@@ -29,9 +29,10 @@ suite('pg intelligence stores', () => {
       sourceRevision: 'rev_a',
     };
 
+    const runId = Date.now();
     const first = await stores.recommendations.upsert({
       ...base,
-      recommendationId: 'rec_pg_1',
+      recommendationId: `rec_pg_${runId}_1`,
     });
     await stores.recommendations.decide(first.recommendationId, {
       status: 'dismissed',
@@ -40,7 +41,7 @@ suite('pg intelligence stores', () => {
 
     const second = await stores.recommendations.upsert({
       ...base,
-      recommendationId: 'rec_pg_2',
+      recommendationId: `rec_pg_${runId}_2`,
       sourceRevision: 'rev_b',
     });
     expect(second.recommendationId).toBe(first.recommendationId);

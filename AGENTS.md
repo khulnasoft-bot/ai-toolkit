@@ -214,9 +214,14 @@ continuous intelligence until their prerequisites are in place.
   (`RepositoryIndexer.resolveRemoteHead`), indexes the pinned snapshot via
   `indexRemote`, runs `deriveRecommendations`, and upserts through the
   control plane (Postgres stores when `DATABASE_URL` is set; snapshot
-  tarballs cached via `AITK_OBJECT_STORE*`/`AITK_S3*\*`). Per-repo failures
-  are isolated in the scan report. Dependency/security watch and
-  productivity metrics are not yet wired.
+  tarballs cached via `AITK_OBJECT_STORE*`/`AITK_S3_*`). Per-repo failures
+  are isolated in the scan report. Productivity metrics:
+  `ControlPlane.getProjectMetrics(projectId)` / `GET /v1/metrics?projectId=`
+  compute longitudinal measures (durations, repair cycles, verification
+  pass rate, publication rate) from the domain-event log — methodology is
+  documented in the payload (`services/control-plane/src/metrics.ts`) and
+  surfaced in the console's Insights panel. Dependency/security watch is
+  not yet wired.
 - Developer console (Phase 6): `apps/console` (`@ai-toolkit/console`) is a
   zero-dependency workbench — serves a single-page UI (tasks, plan, events,
   pending approvals with bound-candidate detail, project audit feed) and

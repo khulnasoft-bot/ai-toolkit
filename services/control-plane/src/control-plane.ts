@@ -42,6 +42,10 @@ import {
   type RecommendationStore,
 } from '@ai-toolkit/platform-intelligence';
 import type { StoredApproval, StoredTask, TaskStore } from './task-store';
+import {
+  computeProjectMetrics,
+  type ProjectProductivityReport,
+} from './metrics';
 
 /** Request handed to the injected publisher port. Structurally identical to
  *  the publisher service's `PublishRequest`. */
@@ -246,6 +250,11 @@ export interface ControlPlane {
     memoryId: string,
     reason?: string,
   ): Promise<MemoryEntry | undefined>;
+  /**
+   * Phase 7 productivity metrics for a project, computed from the durable
+   * domain-event log (see `metrics.ts` for methodology).
+   */
+  getProjectMetrics(projectId: string): Promise<ProjectProductivityReport>;
 }
 
 const STATUS_EVENT: Partial<Record<TaskStatus, DomainEventType>> = {
@@ -1011,6 +1020,11 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
       memoryStore.revalidate(memoryId, revision),
 
     retractMemory: (memoryId, reason) => memoryStore.retract(memoryId, reason),
+
+    async getProjectMetrics(projectId) {
+      const tasks = await store.listByProject(projectId);
+      return computeProjectMetrics(projectId, tasks, clock().toISOString());
+    },
   };
 
   return controlPlane;

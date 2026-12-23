@@ -62,6 +62,8 @@ export const CONSOLE_PAGE = `<!doctype html>
     <h2>Audit</h2><div id="audit"></div>
     <h2>Recommendations</h2><div id="recs"></div>
     <h2>Memories</h2><div id="memories"></div>
+    <h2>Insights</h2>
+    <div class="item" id="metrics-link">Productivity metrics</div>
   </nav>
   <section id="detail"><p class="muted">Select a task or approval request.</p></section>
 </main>
@@ -241,6 +243,34 @@ async function selectMemory(memoryId) {
   }
 }
 
+async function showMetrics() {
+  const d = $('#detail');
+  if (!projectId) { d.innerHTML = '<p class="muted">set project id first</p>'; return; }
+  d.innerHTML = '<p class="muted">loading…</p>';
+  try {
+    const { metrics: m } = await api('/v1/metrics?projectId=' + encodeURIComponent(projectId));
+    const fmt = ms => ms == null ? '—' : (ms >= 60000 ? (ms / 60000).toFixed(1) + 'm' : Math.round(ms / 1000) + 's');
+    const rows = Object.entries(m.byStatus).map(([s, n]) =>
+      '<tr><td>' + badge(s) + '</td><td>' + n + '</td></tr>').join('');
+    d.innerHTML =
+      '<div class="card"><dl class="kv">' +
+      '<dt>tasks</dt><dd>' + m.tasks + ' (' + m.terminalTasks + ' terminal)</dd>' +
+      '<dt>verified</dt><dd>' + m.verifiedTasks + '</dd>' +
+      '<dt>published</dt><dd>' + m.publishedTasks + '</dd>' +
+      '<dt>failed</dt><dd>' + m.failedTasks + '</dd>' +
+      '<dt>avg duration</dt><dd>' + fmt(m.avgDurationMs) + '</dd>' +
+      '<dt>max duration</dt><dd>' + fmt(m.maxDurationMs) + '</dd>' +
+      '<dt>repair cycles</dt><dd>' + m.totalRepairCycles + ' total, max ' + m.maxRepairCycles + '</dd>' +
+      '<dt>verification</dt><dd>' + m.verificationPasses + '/' + m.verificationRuns +
+        (m.verificationPassRate != null ? ' (' + Math.round(m.verificationPassRate * 100) + '%)' : '') + '</dd>' +
+      '</dl>' +
+      '<h2>By status</h2><table>' + rows + '</table>' +
+      '<p class="muted" style="font-size:12px">' + esc(m.methodology) + '</p></div>';
+  } catch (e) {
+    d.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+  }
+}
+
 async function selectTask(taskId) {
   selectedTask = taskId;
   document.querySelectorAll('#tasks .item').forEach(el =>
@@ -334,6 +364,7 @@ $('#load').onclick = () => {
   refresh();
 };
 $('#project').value = projectId;
+$('#metrics-link').onclick = showMetrics;
 refresh();
 setInterval(refresh, 5000);
 </script>
