@@ -40,7 +40,7 @@
     "platform-inventory:check": "node tools/scripts/platform-inventory.mjs --check",
     "platform-registry": "pnpm --filter @ai-toolkit/platform generate-registry",
     "baseline": "node tools/scripts/baseline.mjs",
-    "generate": "node tools/scripts/generate.mjs",
+    "cc": "node tools/scripts/generate.mjs",
     "create-provider": "node tools/create-ai-provider/src/index.js",
     "validate-structure": "node tools/scripts/validate-structure.mjs",
     "arch:deps": "node tools/scripts/check-dependency-direction.mjs",
@@ -74,7 +74,8 @@
     "turbo": "2.11.14",
     "typescript": "5.8.3",
     "update-ts-references": "^3.6.0",
-    "vitest": "4.1.0"
+    "vitest": "4.1.0",
+    "vue-eslint-parser": "^9.4.3"
   },
   "engines": {
     "node": "^18.0.0 || ^20.0.0 || ^22.0.0 || ^24.0.0"

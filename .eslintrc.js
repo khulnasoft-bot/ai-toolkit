@@ -69,5 +69,14 @@ module.exports = {
         ],
       },
     },
+    {
+      // Vue SFCs: parse <script setup lang="ts"> blocks with the TS parser.
+      files: ['**/*.vue'],
+      parser: 'vue-eslint-parser',
+      parserOptions: {
+        parser: require.resolve('@typescript-eslint/parser'),
+        extraFileExtensions: ['.vue'],
+      },
+    },
   ],
 };
