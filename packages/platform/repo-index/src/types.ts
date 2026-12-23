@@ -84,6 +84,12 @@ export interface PackageNode {
   path: string;
   dependencies: string[];
   devDependencies: string[];
+  /**
+   * Declared version ranges keyed by dependency name (deps + peer + dev
+   * merged; later manifests don't overwrite earlier ones). Optional —
+   * populated by `indexRepository`, absent in hand-built indexes.
+   */
+  dependencyVersions?: Record<string, string>;
   provenance: Provenance;
 }
 

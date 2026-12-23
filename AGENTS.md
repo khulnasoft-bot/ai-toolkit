@@ -220,8 +220,12 @@ continuous intelligence until their prerequisites are in place.
   compute longitudinal measures (durations, repair cycles, verification
   pass rate, publication rate) from the domain-event log — methodology is
   documented in the payload (`services/control-plane/src/metrics.ts`) and
-  surfaced in the console's Insights panel. Dependency/security watch is
-  not yet wired.
+  surfaced in the console's Insights panel. Dependency/security watch:
+  `PackageNode.dependencyVersions` records declared ranges; the scanner
+  queries OSV (`apps/scanner/src/osv.ts`, `AITK_OSV_ENDPOINT`, disable
+  with `AITK_SCAN_SECURITY_WATCH=0`) per declared dep and
+  `deriveSecurityRecommendations` emits `security-advisory` recs (new
+  `RecommendationKind`, per-dep dedupe key, severity-aware confidence).
 - Developer console (Phase 6): `apps/console` (`@ai-toolkit/console`) is a
   zero-dependency workbench — serves a single-page UI (tasks, plan, events,
   pending approvals with bound-candidate detail, project audit feed) and

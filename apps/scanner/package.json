@@ -39,6 +39,7 @@
     "@ai-toolkit/platform-contracts": "workspace:*",
     "@ai-toolkit/platform-intelligence": "workspace:*",
     "@ai-toolkit/platform-object-store": "workspace:*",
+    "@ai-toolkit/platform-repo-index": "workspace:*",
     "@ai-toolkit/repository-indexer": "workspace:*"
   },
   "devDependencies": {

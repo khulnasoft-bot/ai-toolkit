@@ -18,7 +18,9 @@ export type RecommendationKind =
   /** Relative import specifier that did not resolve inside the repo. */
   | 'unresolved-internal-import'
   /** Package manifest dependency never imported anywhere in the repo. */
-  | 'unused-dependency';
+  | 'unused-dependency'
+  /** Declared dependency with known security advisories (OSV feed). */
+  | 'security-advisory';
 
 export type RecommendationConfidence = 'high' | 'medium' | 'low';
 

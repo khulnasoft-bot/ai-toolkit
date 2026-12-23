@@ -44,13 +44,44 @@ function packageNameOf(specifier: string): string {
   return specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]!;
 }
 
-interface Draft {
+export interface Draft {
   kind: RecommendationKind;
   dedupeKey: string;
   title: string;
   rationale: string;
   evidence: EvidenceRef[];
   confidence: RecommendationConfidence;
+}
+
+/** Sorts drafts by confidence and stamps full recommendation records. */
+export function finalizeDrafts(
+  index: RepoIndex,
+  drafts: Draft[],
+  options: { maxRecommendations?: number; now?: () => Date } = {},
+): EngineeringRecommendation[] {
+  const now = options.now ?? (() => new Date());
+  const maxRecommendations = options.maxRecommendations ?? 100;
+  const revision = index.commitSha;
+  const sorted = [...drafts].sort(
+    (a, b) =>
+      CONFIDENCE_RANK[a.confidence] - CONFIDENCE_RANK[b.confidence] ||
+      a.dedupeKey.localeCompare(b.dedupeKey),
+  );
+  const stamp = now().toISOString();
+  return sorted.slice(0, maxRecommendations).map(d => ({
+    recommendationId: createId('rec'),
+    repositoryId: index.repositoryId,
+    dedupeKey: d.dedupeKey,
+    kind: d.kind,
+    title: d.title,
+    rationale: d.rationale,
+    evidence: d.evidence,
+    confidence: d.confidence,
+    sourceRevision: revision,
+    status: 'open' as const,
+    createdAt: stamp,
+    updatedAt: stamp,
+  }));
 }
 
 /**
@@ -63,10 +94,8 @@ export function deriveRecommendations(
   index: RepoIndex,
   options: DeriveOptions = {},
 ): EngineeringRecommendation[] {
-  const now = options.now ?? (() => new Date());
   const oversizedBytes = options.oversizedBytes ?? 65_536;
   const maxRecommendations = options.maxRecommendations ?? 100;
-  const revision = index.commitSha;
   const drafts: Draft[] = [];
 
   const fileByPath = new Map(index.files.map(f => [f.path, f]));
@@ -183,25 +212,8 @@ export function deriveRecommendations(
     }
   }
 
-  drafts.sort(
-    (a, b) =>
-      CONFIDENCE_RANK[a.confidence] - CONFIDENCE_RANK[b.confidence] ||
-      a.dedupeKey.localeCompare(b.dedupeKey),
-  );
-
-  const stamp = now().toISOString();
-  return drafts.slice(0, maxRecommendations).map(d => ({
-    recommendationId: createId('rec'),
-    repositoryId: index.repositoryId,
-    dedupeKey: d.dedupeKey,
-    kind: d.kind,
-    title: d.title,
-    rationale: d.rationale,
-    evidence: d.evidence,
-    confidence: d.confidence,
-    sourceRevision: revision,
-    status: 'open' as const,
-    createdAt: stamp,
-    updatedAt: stamp,
-  }));
+  return finalizeDrafts(index, drafts, {
+    maxRecommendations,
+    now: options.now,
+  });
 }

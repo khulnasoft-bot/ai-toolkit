@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { RepoIndex } from '@ai-toolkit/platform-repo-index';
 import { deriveRecommendations } from './detectors';
+import { deriveSecurityRecommendations } from './security';
 import { createRecommendationStore } from './recommendations';
 import { createMemoryStore, memoryIsStale } from './memory';
 
@@ -163,6 +164,70 @@ describe('deriveRecommendations', () => {
       'vitest',
     ]);
     expect(unused.every(r => r.confidence === 'low')).toBe(true);
+  });
+});
+
+describe('deriveSecurityRecommendations', () => {
+  const pkg = {
+    name: 'app',
+    path: '',
+    dependencies: ['lodash', 'react'],
+    devDependencies: ['vitest'],
+    dependencyVersions: { lodash: '^4.17.20', react: '^18.2.0' },
+    provenance: {
+      extractor: 'test',
+      parser: 'regex' as const,
+      completeness: 'syntax' as const,
+      sourcePath: 'package.json',
+      revision: REV,
+    },
+  };
+
+  it('emits one security-advisory rec per vulnerable dependency', () => {
+    const recs = deriveSecurityRecommendations(
+      index({
+        packages: [pkg],
+        files: [file('package.json')],
+      }),
+      new Map([
+        [
+          'lodash',
+          [
+            {
+              id: 'GHSA-xxxx',
+              summary: 'Prototype pollution',
+              severity: 'HIGH',
+              score: 7.4,
+              url: 'https://osv.dev/vulnerability/GHSA-xxxx',
+            },
+          ],
+        ],
+      ]),
+    );
+    expect(recs).toHaveLength(1);
+    const rec = recs[0]!;
+    expect(rec.kind).toBe('security-advisory');
+    expect(rec.dedupeKey).toBe('security-advisory:lodash');
+    expect(rec.confidence).toBe('high'); // severity score >= 7
+    expect(rec.sourceRevision).toBe(REV);
+    expect(rec.evidence.some(e => e.detail?.includes('GHSA-xxxx'))).toBe(true);
+    expect(rec.evidence.some(e => e.detail?.includes('^4.17.20'))).toBe(true);
+  });
+
+  it('returns nothing when no advisories match and medium confidence for low severity', () => {
+    const clean = deriveSecurityRecommendations(
+      index({ packages: [pkg] }),
+      new Map([['react', [{ id: 'CVE-1', severity: 'LOW' }]]]),
+    );
+    // 'react' isn't declared-with-version? it is declared — expect a rec.
+    expect(clean).toHaveLength(1);
+    expect(clean[0]!.confidence).toBe('medium');
+
+    const none = deriveSecurityRecommendations(
+      index({ packages: [pkg] }),
+      new Map(),
+    );
+    expect(none).toHaveLength(0);
   });
 });
 

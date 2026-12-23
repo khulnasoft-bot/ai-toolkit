@@ -7,7 +7,10 @@ import { createObjectStoreFromEnv } from '@ai-toolkit/platform-object-store';
 import {
   createRecommendationStore,
   deriveRecommendations,
+  deriveSecurityRecommendations,
+  type SecurityAdvisory,
 } from '@ai-toolkit/platform-intelligence';
+import { baseVersion, createOsvClient } from './osv';
 import {
   createRepositoryIndexer,
   type RepositoryIndexer,
@@ -44,6 +47,18 @@ export interface ScanDeps {
       }
     >,
   ) => Promise<unknown>;
+  /**
+   * Optional advisory feed lookup for the dependency/security watch
+   * (Phase 7). When provided, every declared dependency is queried and
+   * `security-advisory` recommendations are derived alongside the static
+   * detectors. Absent = security watch disabled.
+   */
+  queryAdvisories?: (dep: {
+    name: string;
+    version?: string;
+  }) => Promise<SecurityAdvisory[]>;
+  /** Max dependencies queried per scan (default 100). */
+  maxAdvisoryQueries?: number;
   log?: (msg: string) => void;
 }
 
@@ -51,6 +66,23 @@ const log = {
   info: (msg: string) => console.log(`[scanner] ${msg}`),
   warn: (msg: string) => console.warn(`[scanner] ${msg}`),
 };
+
+/** Unique declared dependencies across all manifests in the index. */
+function collectDependencies(
+  index: import('@ai-toolkit/platform-repo-index').RepoIndex,
+): Array<{ name: string; version?: string }> {
+  const seen = new Map<string, string | undefined>();
+  for (const pkg of index.packages) {
+    for (const name of [...pkg.dependencies, ...pkg.devDependencies]) {
+      if (!seen.has(name)) {
+        seen.set(name, pkg.dependencyVersions?.[name]);
+      }
+    }
+  }
+  return [...seen.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, version]) => ({ name, version }));
+}
 
 /**
  * Scans one repository: resolves the ref to a commit SHA, indexes the
@@ -83,6 +115,30 @@ export async function scanRepository(
       ...r,
       projectId: repo.projectId ?? r.projectId,
     }));
+
+    // Dependency/security watch: query the advisory feed for every
+    // declared dependency, then derive security-advisory recommendations.
+    if (deps.queryAdvisories) {
+      const depsToQuery = collectDependencies(index);
+      const cap = deps.maxAdvisoryQueries ?? 100;
+      const advisoryMap = new Map<string, SecurityAdvisory[]>();
+      for (const dep of depsToQuery.slice(0, cap)) {
+        try {
+          const hits = await deps.queryAdvisories(dep);
+          if (hits.length > 0) advisoryMap.set(dep.name, hits);
+        } catch {
+          // Feed failures for one dep never block the scan.
+        }
+      }
+      if (advisoryMap.size > 0) {
+        recommendations.push(
+          ...deriveSecurityRecommendations(index, advisoryMap).map(r => ({
+            ...r,
+            projectId: repo.projectId ?? r.projectId,
+          })),
+        );
+      }
+    }
     if (recommendations.length > 0) {
       await deps.upsertRecommendations(recommendations);
     }
@@ -213,12 +269,24 @@ export async function createScannerFromEnv(
     );
   }
 
+  const osv =
+    env.AITK_SCAN_SECURITY_WATCH === '0'
+      ? undefined
+      : createOsvClient({ endpoint: env.AITK_OSV_ENDPOINT });
+
   const scanner = createScanner({
     repos,
     intervalMs: env.AITK_SCAN_INTERVAL_MS
       ? Number(env.AITK_SCAN_INTERVAL_MS)
       : undefined,
-    deps: { indexer, upsertRecommendations, log: log.info },
+    deps: {
+      indexer,
+      upsertRecommendations,
+      log: log.info,
+      queryAdvisories: osv
+        ? ({ name, version }) => osv.query(name, baseVersion(version))
+        : undefined,
+    },
   });
 
   return {

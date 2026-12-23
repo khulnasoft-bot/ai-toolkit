@@ -24,7 +24,10 @@ function makeRepo(): { repo: string; sha: string } {
     join(repo, 'src.ts'),
     'export function uncovered() {\n  return 42;\n}\n',
   );
-  writeFileSync(join(repo, 'package.json'), '{"name":"fixture"}\n');
+  writeFileSync(
+    join(repo, 'package.json'),
+    '{"name":"fixture","dependencies":{"lodash":"^4.0.0"}}\n',
+  );
   git(repo, ['add', '-A']);
   git(repo, ['commit', '-qm', 'init']);
   return { repo, sha: git(repo, ['rev-parse', 'HEAD']) };
@@ -88,5 +91,40 @@ describe('scan runner', () => {
     expect(reports[0]!.recommendations).toBe(0);
     expect(reports[1]!.error).toBeUndefined();
     expect(reports[1]!.recommendations).toBeGreaterThan(0);
+  });
+
+  it('derives security-advisory recommendations via the advisory feed', async () => {
+    const { repo } = makeRepo();
+    const store = createRecommendationStore();
+    const queried: string[] = [];
+    const reports = await scanOnce(
+      [{ repositoryId: 'repo_sec', url: repo, projectId: 'proj_1' }],
+      {
+        indexer: createRepositoryIndexer(),
+        upsertRecommendations: input =>
+          Promise.all(input.map(r => store.upsert(r))),
+        queryAdvisories: async ({ name, version }) => {
+          queried.push(`${name}@${version ?? ''}`);
+          return name === 'lodash'
+            ? [
+                {
+                  id: 'GHSA-test',
+                  summary: 'test advisory',
+                  severity: 'HIGH',
+                  score: 7.5,
+                },
+              ]
+            : [];
+        },
+      },
+    );
+    expect(reports[0]!.error).toBeUndefined();
+    expect(queried).toContain('lodash@^4.0.0');
+    const listed = await store.list({ repositoryId: 'repo_sec' });
+    const sec = listed.filter(r => r.kind === 'security-advisory');
+    expect(sec).toHaveLength(1);
+    expect(sec[0]!.dedupeKey).toBe('security-advisory:lodash');
+    expect(sec[0]!.projectId).toBe('proj_1');
+    expect(sec[0]!.confidence).toBe('high');
   });
 });

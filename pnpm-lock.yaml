@@ -151,6 +151,9 @@ importers:
       '@ai-toolkit/platform-object-store':
         specifier: workspace:*
         version: link:../../packages/platform/object-store
+      '@ai-toolkit/platform-repo-index':
+        specifier: workspace:*
+        version: link:../../packages/platform/repo-index
       '@ai-toolkit/repository-indexer':
         specifier: workspace:*
         version: link:../../services/repository-indexer
