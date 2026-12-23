@@ -1,0 +1,424 @@
+/**
+ * Single-page console UI (vanilla JS, no build step). Talks to the API
+ * through the console server's /v1 proxy — no CORS, token stays server-side.
+ */
+export const CONSOLE_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Toolkit Console</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+         background: #0d1117; color: #c9d1d9; }
+  header { display: flex; gap: 8px; align-items: center; padding: 10px 16px;
+           background: #161b22; border-bottom: 1px solid #30363d; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  input, button { font: inherit; background: #0d1117; color: #c9d1d9;
+                  border: 1px solid #30363d; border-radius: 6px; padding: 5px 9px; }
+  button { cursor: pointer; background: #238636; border-color: #238636; color: #fff; }
+  button.secondary { background: #21262d; border-color: #30363d; color: #c9d1d9; }
+  button.danger { background: #da3633; border-color: #da3633; }
+  main { display: grid; grid-template-columns: 340px 1fr; gap: 0; min-height: calc(100vh - 49px); }
+  nav { border-right: 1px solid #30363d; overflow-y: auto; }
+  nav h2, section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+                       color: #8b949e; margin: 14px 12px 6px; }
+  .item { padding: 8px 12px; border-bottom: 1px solid #21262d; cursor: pointer; }
+  .item:hover, .item.active { background: #161b22; }
+  .item .id { color: #58a6ff; }
+  .badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px;
+           background: #21262d; border: 1px solid #30363d; margin-left: 6px; }
+  .badge.verified, .badge.completed, .badge.approved { color: #3fb950; border-color: #238636; }
+  .badge.failed, .badge.rejected { color: #f85149; border-color: #da3633; }
+  .badge.pending, .badge.running, .badge.needs_changes { color: #d29922; border-color: #9e6a03; }
+  section { padding: 16px 20px; overflow-y: auto; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+          padding: 14px 16px; margin-bottom: 14px; }
+  .kv { display: grid; grid-template-columns: 160px 1fr; gap: 4px 12px; font-size: 13px; }
+  .kv dt { color: #8b949e; } .kv dd { margin: 0; word-break: break-all; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #21262d; }
+  th { color: #8b949e; font-weight: 600; }
+  .paths span { display: inline-block; background: #21262d; border-radius: 4px;
+                padding: 1px 6px; margin: 2px 4px 2px 0; font-size: 12px; }
+  .muted { color: #8b949e; }
+  .err { color: #f85149; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AI Toolkit Console</h1>
+  <input id="project" placeholder="project id" size="18">
+  <button id="load">Load</button>
+  <span class="muted" id="status"></span>
+</header>
+<main>
+  <nav>
+    <h2>Tasks</h2><div id="tasks"></div>
+    <h2>Pending approvals</h2><div id="approvals"></div>
+    <h2>Audit</h2><div id="audit"></div>
+    <h2>Recommendations</h2><div id="recs"></div>
+    <h2>Memories</h2><div id="memories"></div>
+    <h2>Insights</h2>
+    <div class="item" id="metrics-link">Productivity metrics</div>
+    <div class="item" id="new-task-link">+ New task</div>
+  </nav>
+  <section id="detail"><p class="muted">Select a task or approval request.</p></section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c =>
+  ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const short = s => s && s.length > 14 ? s.slice(0, 8) + '…' + s.slice(-4) : (s ?? '');
+let projectId = localStorage.getItem('aitk.project') || '';
+let selectedTask = null;
+let pollTimer = null;
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error?.message || res.statusText);
+  return data;
+}
+
+function badge(status) {
+  return '<span class="badge ' + esc(status) + '">' + esc(status) + '</span>';
+}
+
+async function loadTasks() {
+  if (!projectId) return;
+  const { tasks } = await api('/v1/tasks?projectId=' + encodeURIComponent(projectId));
+  $('#tasks').innerHTML = tasks.map(t =>
+    '<div class="item" data-task="' + esc(t.taskId) + '">' +
+    '<span class="id">' + esc(short(t.taskId)) + '</span>' + badge(t.status) +
+    '<div class="muted">' + esc((t.objective || '').slice(0, 60)) + '</div></div>').join('');
+  document.querySelectorAll('#tasks .item').forEach(el =>
+    el.onclick = () => selectTask(el.dataset.task));
+}
+
+async function loadApprovals() {
+  const { requests } = await api('/v1/approval-requests?status=pending');
+  $('#approvals').innerHTML = requests.length ? requests.map(r =>
+    '<div class="item" data-req="' + esc(r.requestId) + '">' +
+    '<span class="id">' + esc(short(r.requestId)) + '</span>' + badge(r.status) +
+    '<div class="muted">' + esc(r.action) + ' · ' + esc(short(r.candidateTreeSha)) + '</div></div>').join('')
+    : '<div class="item muted">none pending</div>';
+  document.querySelectorAll('#approvals .item[data-req]').forEach(el =>
+    el.onclick = () => selectRequest(el.dataset.req));
+}
+
+async function loadAudit() {
+  if (!projectId) return;
+  const { events } = await api('/v1/audit?projectId=' + encodeURIComponent(projectId) + '&limit=50');
+  $('#audit').innerHTML = events.slice().reverse().map(e =>
+    '<div class="item"><span class="muted">' + esc(e.occurredAt.slice(11, 19)) + '</span> ' +
+    '<span class="id">' + esc(e.eventType) + '</span> ' +
+    '<div class="muted">' + esc(short(e.aggregateId)) + '</div></div>').join('');
+}
+
+async function loadRecs() {
+  const qs = projectId ? '?projectId=' + encodeURIComponent(projectId) : '';
+  const { recommendations } = await api('/v1/recommendations' + qs);
+  $('#recs').innerHTML = recommendations.length ? recommendations.map(r =>
+    '<div class="item" data-rec="' + esc(r.recommendationId) + '">' +
+    '<span class="id">' + esc(r.kind) + '</span>' + badge(r.status) +
+    '<div class="muted">' + esc((r.title || '').slice(0, 60)) + '</div></div>').join('')
+    : '<div class="item muted">none</div>';
+  document.querySelectorAll('#recs .item[data-rec]').forEach(el =>
+    el.onclick = () => selectRec(el.dataset.rec));
+}
+
+async function loadMemories() {
+  if (!projectId) { $('#memories').innerHTML = '<div class="item muted">set project id</div>'; return; }
+  const { memories } = await api('/v1/memories?projectId=' + encodeURIComponent(projectId));
+  $('#memories').innerHTML = memories.length ? memories.map(m =>
+    '<div class="item" data-mem="' + esc(m.memoryId) + '">' +
+    '<span class="id">' + esc(m.kind) + '</span>' + badge(m.status) +
+    '<div class="muted">' + esc((m.content || '').slice(0, 60)) + '</div></div>').join('')
+    : '<div class="item muted">none</div>';
+  document.querySelectorAll('#memories .item[data-mem]').forEach(el =>
+    el.onclick = () => selectMemory(el.dataset.mem));
+}
+
+async function selectRec(recommendationId) {
+  const d = $('#detail');
+  d.innerHTML = '<p class="muted">loading…</p>';
+  try {
+    const qs = projectId ? '?projectId=' + encodeURIComponent(projectId) : '';
+    const { recommendations } = await api('/v1/recommendations' + qs);
+    const r = recommendations.find(x => x.recommendationId === recommendationId);
+    if (!r) throw new Error('recommendation not found');
+    const ev = (r.evidence || []).map(e =>
+      '<tr><td>' + esc(e.kind) + '</td><td>' + esc(e.path || e.name || '') + '</td><td class="muted">' +
+      esc(e.detail || short(e.contentHash)) + '</td></tr>').join('');
+    d.innerHTML =
+      '<div class="card"><dl class="kv">' +
+      '<dt>kind</dt><dd>' + badge(r.kind) + ' ' + esc(r.confidence) + '</dd>' +
+      '<dt>title</dt><dd>' + esc(r.title) + '</dd>' +
+      '<dt>rationale</dt><dd>' + esc(r.rationale) + '</dd>' +
+      '<dt>repository</dt><dd>' + esc(r.repositoryId) + '</dd>' +
+      '<dt>source revision</dt><dd>' + esc(short(r.sourceRevision)) + '</dd>' +
+      '<dt>status</dt><dd>' + badge(r.status) + (r.decidedBy ? ' by ' + esc(r.decidedBy) : '') + '</dd>' +
+      '</dl>' +
+      (ev ? '<h2>Evidence</h2><table><tr><th>kind</th><th>ref</th><th>detail</th></tr>' + ev + '</table>' : '') +
+      (r.status === 'open'
+        ? '<div class="row" style="margin-top:14px"><button id="rec-act">Mark acted</button>' +
+          '<button id="rec-dismiss" class="danger">Dismiss</button>' +
+          '<span class="muted" id="rec-status"></span></div>'
+        : '') + '</div>';
+    if (r.status === 'open') {
+      $('#rec-act').onclick = () => recDecision(r.recommendationId, 'acted');
+      $('#rec-dismiss').onclick = () => recDecision(r.recommendationId, 'dismissed');
+    }
+  } catch (e) {
+    d.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+  }
+}
+
+async function recDecision(recommendationId, status) {
+  const who = prompt('Decide as (principal):', 'console-user');
+  if (!who) return;
+  const reason = prompt('Reason (optional):', '');
+  try {
+    await api('/v1/recommendations/' + encodeURIComponent(recommendationId) + '/decision', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status, decidedBy: who, reason: reason || undefined }),
+    });
+    await loadRecs();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function selectMemory(memoryId) {
+  const d = $('#detail');
+  d.innerHTML = '<p class="muted">loading…</p>';
+  try {
+    const { memories } = await api('/v1/memories?projectId=' + encodeURIComponent(projectId));
+    const m = memories.find(x => x.memoryId === memoryId);
+    if (!m) throw new Error('memory not found');
+    d.innerHTML =
+      '<div class="card"><dl class="kv">' +
+      '<dt>kind</dt><dd>' + esc(m.kind) + '</dd>' +
+      '<dt>status</dt><dd>' + badge(m.status) + '</dd>' +
+      '<dt>content</dt><dd>' + esc(m.content) + '</dd>' +
+      '<dt>source</dt><dd>' + esc(m.provenance.sourcePath || '—') + ' @ ' + esc(short(m.provenance.sourceRevision)) + '</dd>' +
+      '<dt>policy</dt><dd>' + esc(m.revalidation.policy.type) + '</dd>' +
+      '<dt>last validated</dt><dd>' + esc(m.revalidation.lastValidatedAt || 'never') + '</dd>' +
+      (m.retractionReason ? '<dt>retraction</dt><dd>' + esc(m.retractionReason) + '</dd>' : '') +
+      '</dl>' +
+      (m.status !== 'retracted'
+        ? '<div class="row" style="margin-top:14px">' +
+          '<button id="mem-reval">Revalidate</button>' +
+          '<button id="mem-retract" class="danger">Retract</button></div>'
+        : '') + '</div>';
+    const rev = $('#mem-reval');
+    if (rev) rev.onclick = async () => {
+      const revision = prompt('Validated against revision:', m.provenance.sourceRevision);
+      if (!revision) return;
+      try {
+        await api('/v1/memories/' + encodeURIComponent(m.memoryId) + '/revalidate', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ revision }),
+        });
+        await loadMemories();
+      } catch (e) { alert(e.message); }
+    };
+    const ret = $('#mem-retract');
+    if (ret) ret.onclick = async () => {
+      const reason = prompt('Retract reason:', '');
+      try {
+        await api('/v1/memories/' + encodeURIComponent(m.memoryId) + '/retract', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ reason: reason || undefined }),
+        });
+        await loadMemories();
+      } catch (e) { alert(e.message); }
+    };
+  } catch (e) {
+    d.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+  }
+}
+
+async function showMetrics() {
+  const d = $('#detail');
+  if (!projectId) { d.innerHTML = '<p class="muted">set project id first</p>'; return; }
+  d.innerHTML = '<p class="muted">loading…</p>';
+  try {
+    const { metrics: m } = await api('/v1/metrics?projectId=' + encodeURIComponent(projectId));
+    const fmt = ms => ms == null ? '—' : (ms >= 60000 ? (ms / 60000).toFixed(1) + 'm' : Math.round(ms / 1000) + 's');
+    const rows = Object.entries(m.byStatus).map(([s, n]) =>
+      '<tr><td>' + badge(s) + '</td><td>' + n + '</td></tr>').join('');
+    d.innerHTML =
+      '<div class="card"><dl class="kv">' +
+      '<dt>tasks</dt><dd>' + m.tasks + ' (' + m.terminalTasks + ' terminal)</dd>' +
+      '<dt>verified</dt><dd>' + m.verifiedTasks + '</dd>' +
+      '<dt>published</dt><dd>' + m.publishedTasks + '</dd>' +
+      '<dt>failed</dt><dd>' + m.failedTasks + '</dd>' +
+      '<dt>avg duration</dt><dd>' + fmt(m.avgDurationMs) + '</dd>' +
+      '<dt>max duration</dt><dd>' + fmt(m.maxDurationMs) + '</dd>' +
+      '<dt>repair cycles</dt><dd>' + m.totalRepairCycles + ' total, max ' + m.maxRepairCycles + '</dd>' +
+      '<dt>verification</dt><dd>' + m.verificationPasses + '/' + m.verificationRuns +
+        (m.verificationPassRate != null ? ' (' + Math.round(m.verificationPassRate * 100) + '%)' : '') + '</dd>' +
+      '</dl>' +
+      '<h2>By status</h2><table>' + rows + '</table>' +
+      '<p class="muted" style="font-size:12px">' + esc(m.methodology) + '</p></div>';
+  } catch (e) {
+    d.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+  }
+}
+
+function showNewTaskForm() {
+  const d = $('#detail');
+  d.innerHTML =
+    '<div class="card"><h2>Submit task</h2>' +
+    '<div class="kv">' +
+    '<dt>project</dt><dd><input id="f-project" value="' + esc(projectId) + '" size="30"></dd>' +
+    '<dt>repository id</dt><dd><input id="f-repo" placeholder="repo_…" size="30"></dd>' +
+    '<dt>owner / name</dt><dd><input id="f-owner" placeholder="owner" size="14"> / <input id="f-name" placeholder="repo" size="14"></dd>' +
+    '<dt>base sha</dt><dd><input id="f-sha" placeholder="40-hex commit" size="46"></dd>' +
+    '<dt>objective</dt><dd><textarea id="f-objective" rows="3" style="width:100%" placeholder="What should the agent do?"></textarea></dd>' +
+    '<dt>acceptance</dt><dd><input id="f-accept" placeholder="criterion description" size="46"></dd>' +
+    '</div>' +
+    '<div class="row" style="margin-top:12px"><button id="f-submit">Submit</button>' +
+    '<span class="muted" id="f-status"></span></div></div>';
+  $('#f-submit').onclick = async () => {
+    const body = {
+      schemaVersion: '1.0',
+      projectId: $('#f-project').value.trim(),
+      repository: {
+        repositoryId: $('#f-repo').value.trim(),
+        provider: 'github',
+        owner: $('#f-owner').value.trim(),
+        name: $('#f-name').value.trim(),
+        baseSha: $('#f-sha').value.trim(),
+      },
+      objective: $('#f-objective').value.trim(),
+      acceptanceCriteria: [{
+        id: 'AC-001',
+        description: $('#f-accept').value.trim() || 'Objective is satisfied',
+        verification: 'manual',
+      }],
+    };
+    try {
+      const res = await api('/v1/tasks', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      $('#f-status').innerHTML = '<span style="color:#3fb950">submitted ' +
+        esc(res.task?.taskId || '') + '</span>';
+      projectId = body.projectId;
+      localStorage.setItem('aitk.project', projectId);
+      $('#project').value = projectId;
+      await loadTasks();
+    } catch (e) {
+      $('#f-status').innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+    }
+  };
+}
+
+async function selectTask(taskId) {
+  selectedTask = taskId;
+  document.querySelectorAll('#tasks .item').forEach(el =>
+    el.classList.toggle('active', el.dataset.task === taskId));
+  const d = $('#detail');
+  d.innerHTML = '<p class="muted">loading…</p>';
+  try {
+    const [{ task, events }, planRes, artRes] = await Promise.all([
+      api('/v1/tasks/' + encodeURIComponent(taskId)),
+      api('/v1/tasks/' + encodeURIComponent(taskId) + '/plan').catch(() => null),
+      api('/v1/tasks/' + encodeURIComponent(taskId) + '/artifacts').catch(() => null),
+    ]);
+    const steps = planRes?.plan?.steps?.map(s =>
+      '<tr><td>' + esc(s.stepId) + '</td><td>' + esc(s.role) + '</td><td>' + esc(s.kind) + '</td></tr>').join('') || '';
+    d.innerHTML =
+      '<div class="card"><dl class="kv">' +
+      '<dt>task</dt><dd>' + esc(task.taskId) + '</dd>' +
+      '<dt>status</dt><dd>' + badge(task.status) + '</dd>' +
+      '<dt>objective</dt><dd>' + esc(task.objective) + '</dd>' +
+      '<dt>repo</dt><dd>' + esc(task.repository.repositoryId) + ' @ ' + esc(short(task.repository.baseSha)) + '</dd>' +
+      '</dl></div>' +
+      (steps ? '<div class="card"><h2>Plan</h2><table><tr><th>step</th><th>role</th><th>kind</th></tr>' + steps + '</table></div>' : '') +
+      '<div class="card"><h2>Events</h2><table>' +
+      events.map(e => '<tr><td class="muted">' + esc(e.occurredAt.slice(11, 19)) + '</td><td>' + esc(e.eventType) + '</td></tr>').join('') +
+      '</table></div>';
+  } catch (e) {
+    d.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+  }
+}
+
+async function selectRequest(requestId) {
+  const d = $('#detail');
+  d.innerHTML = '<p class="muted">loading…</p>';
+  try {
+    const { request, candidate } = await api('/v1/approval-requests/' + encodeURIComponent(requestId));
+    const checks = (candidate.checks || []).map(c =>
+      '<tr><td>' + esc(c.id) + '</td><td>' + badge(c.status) + '</td><td>' + esc(c.tool) + ' ' + esc(c.toolVersion) + '</td></tr>').join('');
+    d.innerHTML =
+      '<div class="card"><dl class="kv">' +
+      '<dt>action</dt><dd>' + esc(candidate.action) + '</dd>' +
+      '<dt>status</dt><dd>' + badge(request.status) + '</dd>' +
+      '<dt>repository</dt><dd>' + esc(candidate.repositoryId) + '</dd>' +
+      '<dt>base → target</dt><dd>' + esc(short(candidate.baseSha)) + ' → ' + esc(candidate.targetBranch) + '</dd>' +
+      '<dt>candidate tree</dt><dd>' + esc(candidate.candidateTreeSha) + '</dd>' +
+      '<dt>verification</dt><dd>' + badge(candidate.verificationStatus || 'unknown') + ' ' + esc(candidate.verifiedAt || '') + '</dd>' +
+      '</dl>' +
+      '<h2>Changed paths</h2><div class="paths">' +
+      (candidate.changedPaths || []).map(p => '<span>' + esc(p) + '</span>').join('') + '</div>' +
+      (checks ? '<h2>Checks</h2><table><tr><th>check</th><th>status</th><th>tool</th></tr>' + checks + '</table>' : '') +
+      '<div class="row" style="margin-top:14px">' +
+      '<button id="approve">Approve</button>' +
+      '<button id="reject" class="danger">Reject</button>' +
+      '<span class="muted" id="decide-status"></span></div></div>';
+    $('#approve').onclick = () => decide(requestId, 'approved');
+    $('#reject').onclick = () => decide(requestId, 'rejected');
+  } catch (e) {
+    d.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+  }
+}
+
+async function decide(requestId, decision) {
+  const who = prompt('Decide as (principal):', 'console-user');
+  if (!who) return;
+  const reason = decision === 'rejected' ? prompt('Reason:', '') : undefined;
+  try {
+    await api('/v1/approval-requests/' + encodeURIComponent(requestId) + '/decision', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ decision, decidedBy: who, reason: reason || undefined }),
+    });
+    $('#decide-status').textContent = decision + ' — reload pending list';
+    await loadApprovals();
+  } catch (e) {
+    $('#decide-status').innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+  }
+}
+
+async function refresh() {
+  $('#status').textContent = '';
+  try {
+    await Promise.all([loadTasks(), loadApprovals(), loadAudit(), loadRecs(), loadMemories()]);
+    if (selectedTask) await selectTask(selectedTask);
+  } catch (e) {
+    $('#status').innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+  }
+}
+
+$('#load').onclick = () => {
+  projectId = $('#project').value.trim();
+  localStorage.setItem('aitk.project', projectId);
+  refresh();
+};
+$('#project').value = projectId;
+$('#metrics-link').onclick = showMetrics;
+$('#new-task-link').onclick = showNewTaskForm;
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>`;

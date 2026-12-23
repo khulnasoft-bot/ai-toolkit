@@ -17,6 +17,13 @@ export interface TaskPollerOptions {
   intervalMs?: number;
   /** Max concurrently executing tasks per process (default 1). */
   concurrency?: number;
+  /**
+   * Worker capability scheduling (roadmap Phase 5): when set, the poller
+   * only claims tasks whose `requiredCapabilities` are a subset of this
+   * set (e.g. `['linux','gpu']`). Tasks with no requirements always match.
+   * Undefined = accept everything (single-pool dev default).
+   */
+  capabilities?: string[];
   /** Called when a task execution throws; the loop continues regardless. */
   onError?: (taskId: string, error: unknown) => void;
 }
@@ -55,6 +62,9 @@ export function createTaskPoller(options: TaskPollerOptions): TaskPoller {
   ];
   const intervalMs = options.intervalMs ?? 2000;
   const concurrency = Math.max(1, options.concurrency ?? 1);
+  const capabilities = options.capabilities
+    ? new Set(options.capabilities)
+    : undefined;
   const inFlightTasks = new Map<
     string,
     { controller: AbortController; done: Promise<void> }
@@ -71,6 +81,14 @@ export function createTaskPoller(options: TaskPollerOptions): TaskPoller {
     for (const status of statuses) {
       const tasks = await options.store.listByStatus(status);
       for (const t of tasks) {
+        // Capability scheduling: skip tasks requiring capabilities this
+        // worker did not declare — another pool may serve them.
+        if (
+          capabilities &&
+          (t.task.requiredCapabilities ?? []).some(c => !capabilities.has(c))
+        ) {
+          continue;
+        }
         if (!inFlightTasks.has(t.task.taskId)) {
           candidates.push(t.task.taskId);
         }

@@ -18,7 +18,7 @@ These packages are the platform's contracts, domain model, and ports. They are
 | `architecture-graph` | `@ai-toolkit/platform-architecture-graph` | Typed graph nodes/edges with provenance + queries             |
 | `context-engine`     | `@ai-toolkit/platform-context-engine`     | Provenance-bound context pack assembly                        |
 | `model-router`       | `@ai-toolkit/platform-model-router`       | Capability/risk/privacy/cost-aware model selection            |
-| `model-adapters`     | `@ai-toolkit/platform-model-adapters`     | `ModelPort`: fake adapter + real `LanguageModelV3` adapter   |
+| `model-adapters`     | `@ai-toolkit/platform-model-adapters`     | `ModelPort`: fake adapter + real `LanguageModelV3` adapter    |
 | `tool-registry`      | `@ai-toolkit/platform-tool-registry`      | Capability registry + policy broker (decision log)            |
 | `agent-runtime`      | `@ai-toolkit/platform-agent-runtime`      | Bounded `AgentAssignment` loop with budget enforcement        |
 | `agent-planner`      | `@ai-toolkit/platform-agent-planner`      | Plan DAG types, validation, heuristic planner                 |

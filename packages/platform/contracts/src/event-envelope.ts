@@ -20,6 +20,7 @@ export const DOMAIN_EVENT_TYPES = [
   'verification.started',
   'verification.completed',
   'candidate.verified',
+  'task.changes_requested',
   'publication.authorized',
   'publication.rejected',
   'draft_pr.created',
