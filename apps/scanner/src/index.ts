@@ -1,14 +1,20 @@
 import {
   createControlPlane,
   createInMemoryTaskStore,
+  createPostgresArchitectureGraphStore,
   createPostgresIntelligenceStores,
 } from '@ai-toolkit/control-plane';
+import {
+  buildArchitectureGraph,
+  type ArchitectureGraph,
+} from '@ai-toolkit/platform-architecture-graph';
 import { createObjectStoreFromEnv } from '@ai-toolkit/platform-object-store';
 import {
   createRecommendationStore,
   deriveDriftRecommendations,
   deriveRecommendations,
   deriveSecurityRecommendations,
+  deriveTestQualityRecommendations,
   type SecurityAdvisory,
 } from '@ai-toolkit/platform-intelligence';
 import type { RepoIndex } from '@ai-toolkit/platform-repo-index';
@@ -38,6 +44,10 @@ export interface ScanReport {
   recommendations: number;
   /** Architecture-drift findings converted to recommendations this scan. */
   drift?: number;
+  /** Test-quality insights derived this scan. */
+  testQuality?: number;
+  /** Architecture graph persisted for the explorer this scan. */
+  architectureGraph?: { nodes: number; edges: number };
   error?: string;
 }
 
@@ -63,6 +73,15 @@ export interface ScanDeps {
   }) => Promise<SecurityAdvisory[]>;
   /** Max dependencies queried per scan (default 100). */
   maxAdvisoryQueries?: number;
+  /**
+   * Phase 6 architecture explorer: persists the revision-pinned graph for a
+   * project's repository. Skipped when the repo has no `projectId`
+   * (graphs are tenant-scoped). Save failures never fail the scan.
+   */
+  saveArchitectureGraph?: (input: {
+    projectId: string;
+    graph: ArchitectureGraph;
+  }) => Promise<unknown>;
   /**
    * Last successfully scanned index per repository, used as the drift
    * baseline. `createScanner` supplies a shared map by default so
@@ -127,6 +146,14 @@ export async function scanRepository(
       projectId: repo.projectId ?? r.projectId,
     }));
 
+    // Test quality insights: health of the indexed test files themselves.
+    const testQualityRecs = deriveTestQualityRecommendations(index).map(r => ({
+      ...r,
+      projectId: repo.projectId ?? r.projectId,
+    }));
+    const testQualityCount = testQualityRecs.length;
+    recommendations.push(...testQualityRecs);
+
     // Architecture drift: diff against the previous scan's index when the
     // scanner retains one. First scan (or restart) has no baseline.
     const baseline = deps.previousIndexes?.get(repo.repositoryId);
@@ -171,16 +198,53 @@ export async function scanRepository(
     if (recommendations.length > 0) {
       await deps.upsertRecommendations(recommendations);
     }
+
+    // Architecture explorer: persist the revision-pinned graph so the
+    // explorer can serve it. Graphs are tenant-scoped, so a repo without a
+    // projectId is skipped (fail closed). A save failure is isolated.
+    let architectureGraph: ScanReport['architectureGraph'];
+    if (deps.saveArchitectureGraph) {
+      if (!repo.projectId) {
+        deps.log?.(
+          `${repo.repositoryId}: architecture graph not persisted (no projectId)`,
+        );
+      } else {
+        try {
+          const graph = buildArchitectureGraph(index);
+          await deps.saveArchitectureGraph({
+            projectId: repo.projectId,
+            graph,
+          });
+          architectureGraph = {
+            nodes: graph.nodes.length,
+            edges: graph.edges.length,
+          };
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          deps.log?.(
+            `${repo.repositoryId}: architecture graph not saved — ${message}`,
+          );
+        }
+      }
+    }
+
     deps.previousIndexes?.set(repo.repositoryId, index);
     deps.log?.(
       `${repo.repositoryId}@${commitSha.slice(0, 12)}: ${recommendations.length} recommendations` +
-        (driftCount > 0 ? ` (${driftCount} drift)` : ''),
+        (driftCount > 0 ? ` (${driftCount} drift)` : '') +
+        (testQualityCount > 0 ? ` (${testQualityCount} test-quality)` : '') +
+        (architectureGraph
+          ? ` (graph: ${architectureGraph.nodes}n/${architectureGraph.edges}e)`
+          : ''),
     );
     return {
       repositoryId: repo.repositoryId,
       commitSha,
       recommendations: recommendations.length,
       drift: driftCount,
+      testQuality: testQualityCount,
+      ...(architectureGraph ? { architectureGraph } : {}),
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -259,19 +323,39 @@ export interface ScannerEnv {
   [key: string]: string | undefined;
 }
 
+export interface ScannerEnvOverrides {
+  /** Log sink (defaults to console). */
+  log?: (msg: string) => void;
+  /** Persistence sinks used only when explicitly authorized (test/CI seam). */
+  upsertRecommendations?: ScanDeps['upsertRecommendations'];
+  saveArchitectureGraph?: ScanDeps['saveArchitectureGraph'];
+}
+
+export interface ScannerHandle {
+  scanner: Scanner;
+  /** True when the environment explicitly authorized persisting findings. */
+  authorized: boolean;
+  close(): Promise<void>;
+}
+
 /**
  * Composition root. Env contract:
  * - `AITK_SCAN_REPOS` — JSON array of `{repositoryId, url, projectId?, ref?}`.
+ * - `AITK_SCAN_AUTHORIZED=1` — explicit authorization to persist derived
+ *   recommendations. Without it the scanner runs in report-only dry-run mode:
+ *   no autonomous side effect occurs (roadmap Phase 7 exit criterion).
  * - `AITK_SCAN_INTERVAL_MS` — scan interval (default 3600000).
  * - `AITK_SCAN_ONCE=1` — run a single scan and exit.
- * - `DATABASE_URL` — Postgres intelligence stores (migration 0007);
+ * - `DATABASE_URL` — Postgres intelligence stores (migration 0007) and
+ *   architecture graph store (migration 0009, when authorized);
  *   otherwise in-memory (dev only — recommendations won't persist).
  * - `AITK_OBJECT_STORE*` / `AITK_S3_*` — snapshot tarball cache via
  *   `createObjectStoreFromEnv`.
  */
 export async function createScannerFromEnv(
   env: ScannerEnv = process.env,
-): Promise<{ scanner: Scanner; close(): Promise<void> }> {
+  overrides: ScannerEnvOverrides = {},
+): Promise<ScannerHandle> {
   const repos = env.AITK_SCAN_REPOS
     ? (JSON.parse(env.AITK_SCAN_REPOS) as ScanRepo[])
     : [];
@@ -281,26 +365,55 @@ export async function createScannerFromEnv(
 
   const objectStore = createObjectStoreFromEnv(env);
   const indexer = createRepositoryIndexer({ objectStore });
+  const logSink = overrides.log ?? log.info;
+  const authorized = env.AITK_SCAN_AUTHORIZED === '1';
 
   const closers: Array<() => Promise<void>> = [];
   let upsertRecommendations: ScanDeps['upsertRecommendations'];
-  if (env.DATABASE_URL) {
+  let saveArchitectureGraph: ScanDeps['saveArchitectureGraph'];
+  if (!authorized) {
+    // Derivation and reporting still run; persistence is suppressed.
+    upsertRecommendations = async input => {
+      logSink(
+        `dry-run: ${input.length} recommendations not persisted (set AITK_SCAN_AUTHORIZED=1)`,
+      );
+    };
+    saveArchitectureGraph = async input => {
+      logSink(
+        `dry-run: architecture graph for ${input.graph.repositoryId} not persisted (set AITK_SCAN_AUTHORIZED=1)`,
+      );
+    };
+  } else if (overrides.upsertRecommendations) {
+    upsertRecommendations = overrides.upsertRecommendations;
+    saveArchitectureGraph = overrides.saveArchitectureGraph;
+  } else if (env.DATABASE_URL) {
     const intelligence = createPostgresIntelligenceStores({
       connectionString: env.DATABASE_URL,
     });
-    closers.push(() => intelligence.close());
+    const architectureGraphs = createPostgresArchitectureGraphStore({
+      connectionString: env.DATABASE_URL,
+    });
+    closers.push(
+      () => intelligence.close(),
+      () => architectureGraphs.close(),
+    );
     const controlPlane = createControlPlane({
       store: createInMemoryTaskStore(), // unused by the scanner
       intelligence: {
         recommendations: intelligence.recommendations,
         memories: intelligence.memories,
       },
+      architectureGraphs,
     });
     upsertRecommendations = input => controlPlane.upsertRecommendations(input);
+    saveArchitectureGraph =
+      overrides.saveArchitectureGraph ??
+      (input => controlPlane.recordArchitectureGraph(input));
   } else {
     const store = createRecommendationStore();
     upsertRecommendations = input =>
       Promise.all(input.map(r => store.upsert(r)));
+    saveArchitectureGraph = overrides.saveArchitectureGraph;
     log.warn(
       'DATABASE_URL unset — recommendations stored in-memory only (dev)',
     );
@@ -319,7 +432,8 @@ export async function createScannerFromEnv(
     deps: {
       indexer,
       upsertRecommendations,
-      log: log.info,
+      saveArchitectureGraph,
+      log: logSink,
       queryAdvisories: osv
         ? ({ name, version }) => osv.query(name, baseVersion(version))
         : undefined,
@@ -328,6 +442,7 @@ export async function createScannerFromEnv(
 
   return {
     scanner,
+    authorized,
     async close() {
       await scanner.stop();
       for (const close of closers) await close();
@@ -336,7 +451,12 @@ export async function createScannerFromEnv(
 }
 
 export async function main(): Promise<void> {
-  const { scanner, close } = await createScannerFromEnv();
+  const { scanner, authorized, close } = await createScannerFromEnv();
+  if (!authorized) {
+    console.log(
+      '[scanner] dry-run — set AITK_SCAN_AUTHORIZED=1 to persist recommendations',
+    );
+  }
   const once = process.env.AITK_SCAN_ONCE === '1';
   if (once) {
     const reports = await scanner.scanOnce();

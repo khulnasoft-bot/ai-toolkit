@@ -1,9 +1,11 @@
 import { readFile } from 'node:fs/promises';
-import { createPrivateKey, type KeyObject } from 'node:crypto';
+import { createPrivateKey, randomUUID, type KeyObject } from 'node:crypto';
 import {
   createControlPlane,
   createInMemoryTaskStore,
+  createInMemoryWorkerRegistry,
   createPostgresTaskStore,
+  createPostgresWorkerRegistry,
   type ControlPlane,
 } from '@ai-toolkit/control-plane';
 import {
@@ -31,6 +33,11 @@ import {
 } from '@ai-toolkit/platform-model-router';
 import { createInMemoryWorkflowEngine } from '@ai-toolkit/platform-workflow';
 import {
+  createContainerBackend,
+  createGitWorktreeBackend,
+  type WorkspaceBackend,
+} from '@ai-toolkit/platform-sandbox';
+import {
   createVerificationService,
   type CheckResultCache,
   type CommandCheck,
@@ -45,6 +52,7 @@ import { createOpenAI } from '@ai-toolkit/openai';
 import { createAnthropic } from '@ai-toolkit/anthropic';
 import type { LanguageModelV3 } from '@ai-toolkit/provider';
 import type { TaskSpec } from '@ai-toolkit/platform-contracts';
+import { detectLocalGpu, detectWorkerProfile } from './worker-profile';
 
 export interface WorkerEnv {
   [key: string]: string | undefined;
@@ -61,8 +69,18 @@ export interface WorkerComposition {
   controlPlane: ControlPlane;
   worker: WorkflowWorker;
   poller: TaskPoller;
+  /** Identity registered in the worker registry (stable for this process). */
+  workerId: string;
+  /** Normalized capabilities advertised to the registry and capability scheduler. */
+  capabilities: string[];
+  /** Worker pool derived from platform/GPU profile (e.g. `linux-cpu`, `linux-gpu`). */
+  pool: string;
+  /** Capabilities reserving this worker for tasks that explicitly require them. */
+  reservedFor: string[];
   /** True when DATABASE_URL-backed stores/engine/leases are in use. */
   durable: boolean;
+  /** Active workspace isolation backend (container or git worktree). */
+  isolation: 'container' | 'git-worktree';
   close(): Promise<void>;
 }
 
@@ -177,6 +195,7 @@ export async function createVerificationFromEnv(
   env: WorkerEnv = process.env,
   options: {
     cacheForTenant?: (tenantId: string) => CheckResultCache | undefined;
+    toolchainFingerprint?: Record<string, string>;
   } = {},
 ): Promise<VerificationService> {
   let signingKey: KeyObject | undefined;
@@ -190,10 +209,34 @@ export async function createVerificationFromEnv(
   const checks = env.AITK_VERIFICATION_CHECKS
     ? (JSON.parse(env.AITK_VERIFICATION_CHECKS) as CommandCheck[])
     : undefined;
+  // Cross-platform cache isolation: the service always includes OS/arch; the
+  // worker adds its Node version, isolation backend and any pinned toolchain
+  // identity (`AITK_TOOLCHAIN_FINGERPRINT` JSON object of strings).
+  let envFingerprint: Record<string, string> = {};
+  if (env.AITK_TOOLCHAIN_FINGERPRINT) {
+    const parsed: unknown = JSON.parse(env.AITK_TOOLCHAIN_FINGERPRINT);
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      Object.values(parsed).some(v => typeof v !== 'string')
+    ) {
+      throw new Error(
+        'AITK_TOOLCHAIN_FINGERPRINT must be a JSON object of string values',
+      );
+    }
+    envFingerprint = parsed as Record<string, string>;
+  }
+  const toolchainFingerprint = {
+    node: process.versions.node,
+    ...envFingerprint,
+    ...options.toolchainFingerprint,
+  };
   return createVerificationService({
     verifierIdentity: env.AITK_VERIFICATION_IDENTITY ?? 'workflow-worker',
     signingKey,
     cacheForTenant: options.cacheForTenant,
+    toolchainFingerprint,
     policy:
       checks || env.AITK_VERIFICATION_POLICY_VERSION
         ? {
@@ -206,21 +249,98 @@ export async function createVerificationFromEnv(
 }
 
 /**
+ * Workspace isolation backend from env (decision D3). Generated code should
+ * run with `AITK_WORKSPACE_BACKEND=container`: every command executes in an
+ * ephemeral container with `--network none`, `--read-only`, `--tmpfs /tmp`,
+ * memory/CPU caps, and only the disposable worktree mounted.
+ *
+ * Env contract:
+ * - `AITK_WORKSPACE_BACKEND` = container | git-worktree (default git-worktree)
+ * - `AITK_WORKSPACES_DIR` — optional parent directory for worktrees
+ * - `AITK_WORKSPACE_IMAGE` — container image (default alpine:3.20)
+ * - `AITK_CONTAINER_NETWORK` = none | bridge (default none; fail closed)
+ * - `AITK_CONTAINER_MEMORY_MB`, `AITK_CONTAINER_CPUS` — resource caps
+ */
+export function createWorkspaceBackendFromEnv(env: WorkerEnv = process.env): {
+  backend: WorkspaceBackend;
+  isolation: 'container' | 'git-worktree';
+} {
+  const kind = env.AITK_WORKSPACE_BACKEND ?? 'git-worktree';
+  const workspacesDir = env.AITK_WORKSPACES_DIR;
+  if (kind === 'git-worktree') {
+    return {
+      backend: createGitWorktreeBackend({ workspacesDir }),
+      isolation: 'git-worktree',
+    };
+  }
+  if (kind === 'container') {
+    const network = env.AITK_CONTAINER_NETWORK ?? 'none';
+    if (network !== 'none' && network !== 'bridge') {
+      throw new Error(
+        `unsupported AITK_CONTAINER_NETWORK '${network}' (expected none | bridge)`,
+      );
+    }
+    return {
+      backend: createContainerBackend({
+        workspacesDir,
+        image: env.AITK_WORKSPACE_IMAGE,
+        network,
+        memoryMb: env.AITK_CONTAINER_MEMORY_MB
+          ? Number(env.AITK_CONTAINER_MEMORY_MB)
+          : undefined,
+        cpus: env.AITK_CONTAINER_CPUS
+          ? Number(env.AITK_CONTAINER_CPUS)
+          : undefined,
+      }),
+      isolation: 'container',
+    };
+  }
+  throw new Error(
+    `unsupported AITK_WORKSPACE_BACKEND '${kind}' (expected container | git-worktree)`,
+  );
+}
+
+/**
  * Composition root for the deployed worker process. With `DATABASE_URL` the
  * task store, durable workflow engine, agent-run memo and leases are all
  * Postgres-backed; without it everything is in-memory (single-process dev).
  */
+function positiveMs(
+  value: string | undefined,
+  fallback: number,
+  name: string,
+): number {
+  if (!value) return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`${name} must be a positive number of milliseconds`);
+  }
+  return parsed;
+}
+
 export async function createWorkerFromEnv(
   env: WorkerEnv = process.env,
 ): Promise<WorkerComposition> {
   const connectionString = env.DATABASE_URL;
   const durable = Boolean(connectionString);
-  const workerId = env.AITK_WORKER_ID;
+  const workerId = env.AITK_WORKER_ID?.trim() || `worker_${randomUUID()}`;
+  const workerVersion = env.AITK_WORKER_VERSION?.trim() || '0.1.0';
+  const heartbeatIntervalMs = positiveMs(
+    env.AITK_WORKER_HEARTBEAT_MS,
+    10_000,
+    'AITK_WORKER_HEARTBEAT_MS',
+  );
+  // The registry TTL is 3× the heartbeat interval (never below the 30s
+  // default) so a live worker refreshes well before its row goes stale.
+  const workerTtlMs = Math.max(30_000, heartbeatIntervalMs * 3);
 
   const store = connectionString
     ? createPostgresTaskStore({ connectionString })
     : createInMemoryTaskStore();
-  const controlPlane = createControlPlane({ store });
+  const workerRegistry = connectionString
+    ? createPostgresWorkerRegistry({ connectionString })
+    : createInMemoryWorkerRegistry();
+  const controlPlane = createControlPlane({ store, workerRegistry });
 
   const models = createModelsFromEnv(env);
 
@@ -251,8 +371,13 @@ export async function createWorkerFromEnv(
     }
   }
 
-  const verification = await createVerificationFromEnv(env, { cacheForTenant });
   const repositoryPathFor = repositoryPathForFromEnv(env);
+  const { backend: workspaceBackend, isolation } =
+    createWorkspaceBackendFromEnv(env);
+  const verification = await createVerificationFromEnv(env, {
+    cacheForTenant,
+    toolchainFingerprint: { isolation },
+  });
 
   // Test-only crash injection (OPEN-ISSUES #4): AITK_CRASH_AT names a
   // deterministic execution point; the worker SIGKILLs itself on first hit
@@ -280,6 +405,10 @@ export async function createWorkerFromEnv(
       : undefined;
 
   const closers: Array<() => Promise<void>> = [];
+  if ('close' in workerRegistry) {
+    const closable = workerRegistry as { close(): Promise<void> };
+    closers.push(() => closable.close());
+  }
   let workerDeps: Parameters<typeof createWorkflowWorker>[0];
 
   if (connectionString) {
@@ -304,6 +433,7 @@ export async function createWorkerFromEnv(
       repositoryPathFor,
       verification,
       leases,
+      workspaceBackend,
       crashHook,
     };
   } else {
@@ -317,11 +447,39 @@ export async function createWorkerFromEnv(
       repositoryPathFor,
       verification,
       leases,
+      workspaceBackend,
       crashHook,
     };
   }
 
   const worker = createWorkflowWorker(workerDeps);
+
+  // Worker identity (blueprint `05` §2–3, roadmap Phase 5): advertise the
+  // platform/arch/GPU capability profile in the shared registry, then
+  // heartbeat before the TTL expires. The poller claims only tasks whose
+  // required capabilities this worker satisfies; specialized pools (GPU,
+  // macOS, Windows) are reserved for tasks that explicitly require them.
+  const gpuInfo = await detectLocalGpu(env);
+  const profile = detectWorkerProfile(env, { isolation, gpu: gpuInfo });
+  const registered = await controlPlane.registerWorker({
+    workerId,
+    capabilities: profile.capabilities,
+    version: workerVersion,
+    metadata: { ...profile.metadata, pid: String(process.pid) },
+    ttlMs: workerTtlMs,
+  });
+  const capabilities = registered.capabilities;
+  const heartbeatTimer = setInterval(() => {
+    void controlPlane.heartbeatWorker(workerId, workerTtlMs).catch(error => {
+      log.warn(`worker heartbeat failed for ${workerId}: ${String(error)}`);
+    });
+  }, heartbeatIntervalMs);
+  heartbeatTimer.unref?.();
+  log.info(
+    `registered ${workerId} in pool ${profile.pool}` +
+      (capabilities.length > 0 ? ` (${capabilities.join(', ')})` : ''),
+  );
+
   const poller = createTaskPoller({
     store,
     runTask: (taskId, signal) => worker.runTask(taskId, signal),
@@ -331,13 +489,11 @@ export async function createWorkerFromEnv(
     concurrency: env.AITK_WORKER_CONCURRENCY
       ? Number(env.AITK_WORKER_CONCURRENCY)
       : undefined,
-    // Capability scheduling: comma-separated worker capabilities
-    // (e.g. AITK_WORKER_CAPABILITIES=linux,gpu). Unset = accept all tasks.
-    capabilities: env.AITK_WORKER_CAPABILITIES
-      ? env.AITK_WORKER_CAPABILITIES.split(',')
-          .map(c => c.trim())
-          .filter(Boolean)
-      : undefined,
+    // Capability + pool scheduling: the worker only claims tasks whose
+    // requiredCapabilities it satisfies; reserved pools only take tasks that
+    // explicitly require them (AITK_WORKER_ACCEPT_GENERAL=1 opts out).
+    capabilities,
+    reservedFor: profile.reservedFor,
     onError: (taskId, error) =>
       log.warn(`task ${taskId} failed: ${String(error)}`),
   });
@@ -349,9 +505,21 @@ export async function createWorkerFromEnv(
     controlPlane,
     worker,
     poller,
+    workerId,
+    capabilities,
+    pool: profile.pool,
+    reservedFor: profile.reservedFor,
     durable,
+    isolation,
     async close() {
+      // Drain-before-upgrade: stop claiming work, stop heartbeats, then mark
+      // the identity draining so inventory never reports a retired worker as
+      // online.
       await poller.stop();
+      clearInterval(heartbeatTimer);
+      await controlPlane.drainWorker(workerId).catch(error => {
+        log.warn(`worker drain failed for ${workerId}: ${String(error)}`);
+      });
       for (const close of closers) await close();
     },
   };

@@ -9,6 +9,7 @@ import {
   createControlPlane,
   createInMemoryTaskStore,
   type ApprovalGrantInput,
+  type ControlPlane,
   type ControlPlaneOptions,
   type PublishPort,
 } from '@ai-toolkit/control-plane';
@@ -558,6 +559,50 @@ describe('intelligence API', () => {
     expect(missing.status).toBe(404);
   });
 
+  it('filters evidence-linked test-quality recommendations by kind', async () => {
+    const { url } = await startApi();
+    const up = await fetch(`${url}/v1/recommendations`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        recommendations: [
+          {
+            ...recBody,
+            recommendationId: 'rec_quality',
+            dedupeKey: 'test-quality:oversized-test:src/x.test.ts',
+            kind: 'test-quality',
+            title: 'src/x.test.ts is 40 KiB of test code',
+            evidence: [
+              {
+                kind: 'file',
+                path: 'src/x.test.ts',
+                contentHash: 'hash-x',
+                detail: '40000 bytes',
+              },
+            ],
+            confidence: 'medium',
+          },
+        ],
+      }),
+    });
+    expect(up.status).toBe(201);
+
+    const list = await fetch(
+      `${url}/v1/recommendations?projectId=proj_1&kind=test-quality`,
+    );
+    const { recommendations } = (await list.json()) as {
+      recommendations: {
+        kind: string;
+        sourceRevision: string;
+        evidence: unknown[];
+      }[];
+    };
+    expect(recommendations).toHaveLength(1);
+    expect(recommendations[0]!.kind).toBe('test-quality');
+    expect(recommendations[0]!.sourceRevision).toBe('a'.repeat(40));
+    expect(recommendations[0]!.evidence).toHaveLength(1);
+  });
+
   it('creates, lists, revalidates and retracts memories', async () => {
     const { url } = await startApi();
 
@@ -621,5 +666,224 @@ describe('intelligence API', () => {
     expect(gone.retractionReason).toBe('superseded');
 
     expect((await fetch(`${url}/v1/memories`)).status).toBe(400);
+  });
+});
+
+describe('worker inventory API', () => {
+  it('lists registered workers with normalized capabilities and derived health', async () => {
+    const { controlPlane, url } = await startApi();
+    await controlPlane.registerWorker({
+      workerId: 'worker_api_1',
+      capabilities: ['linux', 'gpu', 'linux'],
+      version: '0.1.0',
+      metadata: { pid: '42' },
+    });
+
+    const response = await fetch(`${url}/v1/workers`);
+    expect(response.status).toBe(200);
+    const { workers } = (await response.json()) as {
+      workers: {
+        workerId: string;
+        capabilities: string[];
+        state: string;
+        health: string;
+        version?: string;
+      }[];
+    };
+    expect(workers).toHaveLength(1);
+    expect(workers[0]).toMatchObject({
+      workerId: 'worker_api_1',
+      capabilities: ['gpu', 'linux'],
+      state: 'active',
+      health: 'online',
+      version: '0.1.0',
+    });
+
+    await controlPlane.drainWorker('worker_api_1');
+    const drained = (await (await fetch(`${url}/v1/workers`)).json()) as {
+      workers: { health: string }[];
+    };
+    expect(drained.workers[0]?.health).toBe('draining');
+  });
+});
+
+const ARCH_REV = 'f'.repeat(40);
+
+function architectureGraphFixture(): Parameters<
+  ControlPlane['recordArchitectureGraph']
+>[0]['graph'] {
+  const provenance = {
+    extractor: 'test',
+    revision: ARCH_REV,
+    confidence: 'high' as const,
+    observedAt: '2026-01-01T00:00:00.000Z',
+  };
+  return {
+    schemaVersion: '1.0',
+    repositoryId: 'repo_api_arch',
+    revision: ARCH_REV,
+    nodes: [
+      {
+        id: 'file:src/a.ts',
+        kind: 'file',
+        label: 'src/a.ts',
+        path: 'src/a.ts',
+        revision: ARCH_REV,
+      },
+      {
+        id: 'file:src/b.ts',
+        kind: 'file',
+        label: 'src/b.ts',
+        path: 'src/b.ts',
+        revision: ARCH_REV,
+      },
+      {
+        id: 'test:src/a.test.ts',
+        kind: 'test',
+        label: 'src/a.test.ts',
+        path: 'src/a.test.ts',
+        revision: ARCH_REV,
+      },
+    ],
+    edges: [
+      {
+        id: 'file:src/b.ts|imports|file:src/a.ts',
+        from: 'file:src/b.ts',
+        to: 'file:src/a.ts',
+        kind: 'imports',
+        basis: 'static',
+        provenance,
+      },
+      {
+        id: 'test:src/a.test.ts|tests|file:src/a.ts',
+        from: 'test:src/a.test.ts',
+        to: 'file:src/a.ts',
+        kind: 'tests',
+        basis: 'static',
+        provenance,
+      },
+    ],
+  };
+}
+
+describe('architecture explorer API', () => {
+  it('lists, serves and explains impact for stored graphs per project', async () => {
+    const { controlPlane, url } = await startApi();
+    await controlPlane.recordArchitectureGraph({
+      projectId: 'proj_1',
+      graph: architectureGraphFixture(),
+    });
+    await controlPlane.recordArchitectureGraph({
+      projectId: 'proj_2',
+      graph: architectureGraphFixture(),
+    });
+
+    const listResponse = await fetch(`${url}/v1/architecture?projectId=proj_1`);
+    expect(listResponse.status).toBe(200);
+    const { graphs } = (await listResponse.json()) as {
+      graphs: {
+        projectId: string;
+        repositoryId: string;
+        revision: string;
+        nodeCount: number;
+        edgeCount: number;
+      }[];
+    };
+    expect(graphs).toHaveLength(1);
+    expect(graphs[0]).toMatchObject({
+      projectId: 'proj_1',
+      repositoryId: 'repo_api_arch',
+      revision: ARCH_REV,
+      nodeCount: 3,
+      edgeCount: 2,
+    });
+
+    const graphResponse = await fetch(
+      `${url}/v1/architecture/graph?projectId=proj_1&repositoryId=repo_api_arch`,
+    );
+    expect(graphResponse.status).toBe(200);
+    const { graph } = (await graphResponse.json()) as {
+      graph: {
+        repositoryId: string;
+        revision: string;
+        graph: { nodes: unknown[]; edges: unknown[] };
+      };
+    };
+    expect(graph.repositoryId).toBe('repo_api_arch');
+    expect(graph.revision).toBe(ARCH_REV);
+    expect(graph.graph.nodes).toHaveLength(3);
+    expect(graph.graph.edges).toHaveLength(2);
+
+    const impactResponse = await fetch(
+      `${url}/v1/architecture/impact?projectId=proj_1&repositoryId=repo_api_arch&paths=./src/a.ts`,
+    );
+    expect(impactResponse.status).toBe(200);
+    const { impact } = (await impactResponse.json()) as {
+      impact: {
+        projectId: string;
+        paths: string[];
+        impactedFiles: string[];
+        coveringTests: { path?: string }[];
+      };
+    };
+    expect(impact.projectId).toBe('proj_1');
+    expect(impact.paths).toEqual(['src/a.ts']);
+    expect(impact.impactedFiles).toEqual(['src/b.ts']);
+    expect(impact.coveringTests.map(t => t.path)).toEqual(['src/a.test.ts']);
+
+    const repeated = await fetch(
+      `${url}/v1/architecture/impact?projectId=proj_1&repositoryId=repo_api_arch&path=src/a.ts&path=src/unknown.ts`,
+    );
+    expect(repeated.status).toBe(200);
+  });
+
+  it('validates query parameters and fails closed across tenants', async () => {
+    const { controlPlane, url } = await startApi();
+
+    expect((await fetch(`${url}/v1/architecture`)).status).toBe(400);
+    expect(
+      (await fetch(`${url}/v1/architecture/graph?projectId=proj_1`)).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(
+          `${url}/v1/architecture/graph?projectId=proj_1&repositoryId=repo_api_arch`,
+        )
+      ).status,
+    ).toBe(404);
+
+    await controlPlane.recordArchitectureGraph({
+      projectId: 'proj_1',
+      graph: architectureGraphFixture(),
+    });
+
+    expect(
+      (
+        await fetch(
+          `${url}/v1/architecture/graph?projectId=proj_2&repositoryId=repo_api_arch`,
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await fetch(
+          `${url}/v1/architecture/impact?projectId=proj_1&repositoryId=repo_api_arch`,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(
+          `${url}/v1/architecture/impact?projectId=proj_1&repositoryId=repo_api_arch&paths=../secret`,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(
+          `${url}/v1/architecture/impact?projectId=proj_2&repositoryId=repo_api_arch&paths=src/a.ts`,
+        )
+      ).status,
+    ).toBe(404);
   });
 });

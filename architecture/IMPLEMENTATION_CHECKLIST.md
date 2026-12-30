@@ -76,7 +76,7 @@ Turn the AI TOOLKIT monorepo into a coherent platform architecture with explicit
 - [x] Make the capability matrix machine-generated from provider source, not a manual table — outputs `build/capability-matrix.json`, validated by `pnpm arch:capabilities:check`
 - [x] Define `ModelCapabilityDescriptor` entries for all 12 capability categories (chat, vision, embedding, speech, audio, reasoning, image, video, reranker, moderation, ocr, translation) — `ModelCapability` type already in `@ai-toolkit/capabilities`
 - [x] Ensure `@ai-toolkit/capabilities` is the single source of truth for capability declarations — `model-capabilities.md` now references generated output
-- [ ] Add per-model detail (context window, pricing tier, streaming support, tool calling, structured output) to capability descriptors
+- [x] Add per-model detail (context window, pricing tier, streaming support, tool calling, structured output) to capability descriptors — `ModelCapabilityDescriptor` entries carry `contextWindow`, `streaming`, `toolCalling`, `structuredOutput`, and `pricing` (unit, currency, `tier`); list prices live in `DEFAULT_MODEL_PRICING` and are attached to `DEFAULT_MODEL_DESCRIPTORS` in `@ai-toolkit/capabilities`. `selectModels`/`modelRejectionReasons`/`estimateModelCost` make the metadata queryable for routing
 - [x] Verify that each of the 41 provider packages exports its capability metadata in a discoverable, queryable format — 43 providers detected
 - [x] Add `arch:capabilities` and `arch:capabilities:check` scripts to package.json
 
@@ -92,7 +92,7 @@ Turn the AI TOOLKIT monorepo into a coherent platform architecture with explicit
   - Usage metadata reporting (tokens)
 - [x] Add conformance tests to `@ai-toolkit/provider/src/conformance/` that every provider package should be able to run
 - [x] Run the conformance suite against at least 5 provider packages as a pilot (openai, anthropic, google, azure, amazon-bedrock) — **pilot results**: OpenAI 7/7 pass, Anthropic 4/4 pass, Google 6/7 pass (1 skipped: batch embedding), Azure 7/7 pass
-- [ ] Document any provider-specific deviations from the conformance contract
+- [x] Document any provider-specific deviations from the conformance contract — `architecture/PROVIDER_CONFORMANCE.md` (contract checks, verified pilot results, Anthropic/Google/Azure/Bedrock deviations, suite-level gaps)
 - [x] Add conformance pass/fail status to the capability matrix (via `build/capability-matrix.json`)
 
 **Exit criteria**:
@@ -121,7 +121,7 @@ Turn the AI TOOLKIT monorepo into a coherent platform architecture with explicit
   - ID generation and general utilities
 - [x] Clarify the boundary between `@ai-toolkit/runtime`, `ai-toolkit`, and `@ai-toolkit/provider-utils` (see `PROVIDER_UTILS_AUDIT.md` boundary clarification section)
 - [x] Ensure `@ai-toolkit/runtime` has no Node.js builtin dependencies (verify via `validate-structure`) — passes, no violations
-- [ ] Standardize provider lifecycle: discovery, auth, request mapping, response mapping, streaming, telemetry, error handling
+- [x] Standardize provider lifecycle: discovery, auth, request mapping, response mapping, streaming, telemetry, error handling — lifecycle contract in `@ai-toolkit/provider/src/lifecycle/` (`ProviderLifecycleDescriptor`, `createProviderLifecycle`, `createProviderRegistry`, `resolveProviderAuth`, `classifyProviderError`, `instrumentProviderModel`); auth fails closed with `ProviderAuthenticationError`, error instances register their marker symbols so `isInstance` works; pilot descriptors `openaiLifecycle`, `anthropicLifecycle`, `amazonBedrockLifecycle` are verified by `runProviderLifecycleConformanceTests` in `@ai-toolkit/provider/conformance`
 - [x] Document which `@ai-toolkit/provider-utils` utilities are public vs internal
 - [x] Migrate schema type definitions to `@ai-toolkit/provider` (Foundation) — reduces `mcp:runtime` exception (MCP now imports `FlexibleSchema` from Foundation)
 
@@ -184,11 +184,11 @@ Turn the AI TOOLKIT monorepo into a coherent platform architecture with explicit
 
 **Goal**: Make the platform diagnosable and docs self-maintaining.
 
-- [ ] Define canonical `Run` model (session, run, step, tool call hierarchy)
-- [ ] Define trace, usage, latency, and cost dimensions
-- [ ] Add observability conventions for provider calls, tool invocations, and workflow runs
-- [ ] Define correlation model: session → run → model → tenant → provider
-- [ ] Add debug and trace tooling requirements for support workflows
+- [x] Define canonical `Run` model (session, run, step, tool call hierarchy) — `TaskTrace` in `@ai-toolkit/platform-contracts` (`task → plan → step → agent-run → model-call/tool-call` plus `verification → verification-check` and `publication` spans), derived by `computeTaskTrace` in `services/control-plane/src/task-trace.ts`
+- [x] Define trace, usage, latency, and cost dimensions — spans carry `startedAt`/`endedAt`/`durationMs`, status, attributes, and `AgentUsage` dimensions (model/tool calls, tokens, cost) on agent-run spans plus a `TaskTraceSummary`
+- [x] Add observability conventions for provider calls, tool invocations, and workflow runs — W3C `traceparent` spans at every boundary (event envelopes, agent assignments, model/tool call events, provider request headers via `@ai-toolkit/platform-model-adapters`); see `AGENTS.md` "Task tracing + canonical trace model"
+- [x] Define correlation model: session → run → model → tenant → provider — task trace root (`traceId`/`spanId`) → plan/step → agent-run → model call (request `traceparent` header) and tool call; tenant scoping enforced by `getTaskTrace(projectId, taskId)`
+- [x] Add debug and trace tooling requirements for support workflows — `GET /v1/tasks/:id/trace?projectId=`, `aitk task trace <id> --project <id> [--json]`, and the console Task trace panel render the canonical tree on demand from durable records
 - [x] Add architecture validation commands to developer workflow (`pnpm arch:validate` or equivalent)
 - [x] Add a repo-level inspect command (`pnpm arch:inspect`) that outputs the package registry, dependency graph, and layer classification
 - [x] Make `model-capabilities.md` generate from code — `build/capability-matrix.json` generated from provider source; CI freshness check via `arch:capabilities:check`
@@ -212,9 +212,9 @@ These must all pass before architecture work is considered complete:
 - [x] Every package has a precise architectural role (no package belongs to two layers) — 6-layer model in PACKAGE_INVENTORY.md + DEPENDENCY_RULES.md
 - [x] Dependency direction is enforced in CI (not just documented) — `pnpm arch:deps` + `pnpm arch:validate`
 - [x] Provider implementations pass a conformance suite — conformance test suite in `@ai-toolkit/provider/src/conformance/`
-- [ ] Gateway decisions are capability-driven and policy-aware
-- [ ] Requests can be traced across runtime, gateway, and provider boundaries
-- [ ] Docs are generated from authoritative package metadata
+- [x] Gateway decisions are capability-driven and policy-aware — `resolveCapabilityRoute` (`@ai-toolkit/gateway-router`) selects from the capability catalog with policy-enforced provider allow/deny lists, feature flags, context window, pricing tier, and ranking; explicit models are validated against the catalog and policy (fail closed). Covered by `packages/gateway/router/src/capability-routing.test.ts`
+- [x] Requests can be traced across runtime, gateway, and provider boundaries — task trace root propagates through control-plane events, worker agent assignments, agent-runtime model/tool spans, and the model adapter's provider request `traceparent` header (forwarded by SDK/gateway providers); `getTaskTrace` reconstructs the full tree
+- [x] Docs are generated from authoritative package metadata — `pnpm docs:packages` (`tools/scripts/generate-package-docs.mjs`) generates `architecture/PACKAGE_REFERENCE.md` and `content/docs/07-reference/06-package-catalog.mdx` from workspace manifests, `build/capability-matrix.json`, and conformance pilot presence; `pnpm docs:packages:check` is wired into `pnpm arch:validate`
 - [x] All packages have `stability` and `owners` metadata in `package.json` (ADR-007) — enforced by `validate-structure.mjs`
 - [x] Runtime-neutral packages (`core`, `validation`) have no Node builtin imports (ADR-004, ADR-008) — enforced by `validate-structure.mjs`
 - [x] All published packages have `types`, `import`, `require`, `default` export conditions (ADR-006) — enforced by `validate-structure.mjs`

@@ -1,9 +1,12 @@
 import {
   createControlPlane,
   createInMemoryTaskStore,
+  createPostgresArchitectureGraphStore,
   createPostgresIntelligenceStores,
   createPostgresOutbox,
+  createPostgresProjectPolicyStore,
   createPostgresTaskStore,
+  createPostgresWorkerRegistry,
 } from '@ai-toolkit/control-plane';
 import { createApiServer } from './server';
 import { createPublisherFromEnv } from './publisher';
@@ -41,12 +44,33 @@ async function main(): Promise<void> {
     ? createPostgresOutbox({ connectionString: databaseUrl })
     : undefined;
 
+  // Phase 5 worker registry: Postgres-backed (migration 0008) when
+  // DATABASE_URL is set so GET /v1/workers sees worker processes.
+  const workerRegistry = databaseUrl
+    ? createPostgresWorkerRegistry({ connectionString: databaseUrl })
+    : undefined;
+
+  // Phase 6 architecture explorer: scanner-published graphs (migration 0009)
+  // when DATABASE_URL is set, in-memory otherwise.
+  const architectureGraphs = databaseUrl
+    ? createPostgresArchitectureGraphStore({ connectionString: databaseUrl })
+    : undefined;
+
+  // Phase 6 project policies: Postgres-backed (migration 0010) when
+  // DATABASE_URL is set, in-memory otherwise.
+  const policies = databaseUrl
+    ? createPostgresProjectPolicyStore({ connectionString: databaseUrl })
+    : undefined;
+
   const controlPlane = createControlPlane({
     store,
     producer: { service: 'api', identity: `api-${process.pid}` },
     publisher: publication?.publisher,
     repositoryPathFor: publication?.repositoryPathFor,
     outbox: producerOutbox,
+    workerRegistry,
+    architectureGraphs,
+    policies,
     intelligence: intelligence
       ? {
           recommendations: intelligence.recommendations,

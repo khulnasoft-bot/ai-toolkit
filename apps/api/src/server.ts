@@ -10,12 +10,16 @@ import {
   ApprovalRequestStateError,
   ApprovalRequiredError,
   ApprovalStateError,
+  ArchitectureGraphValidationError,
   IndependentReviewError,
   PlanCreationConflictError,
+  ProjectPolicyValidationError,
+  ProjectPolicyViolationError,
   PublicationStateError,
   PublicationUnavailableError,
   TaskNotFoundError,
   VerifiedCandidateNotFoundError,
+  workerPoolOf,
 } from '@ai-toolkit/control-plane';
 import {
   ConcurrencyConflictError,
@@ -313,6 +317,107 @@ export function createApiServer(options: ApiServerOptions): Server {
         return send(res, 200, { events });
       }
 
+      // GET /v1/workers — admin worker inventory (blueprint `09` §1): worker
+      // identities, advertised capabilities, derived health and pool id.
+      if (req.method === 'GET' && path === '/v1/workers') {
+        const workers = await controlPlane.listWorkers();
+        const pools = await controlPlane.listWorkerPools();
+        return send(res, 200, {
+          workers: workers.map(worker => ({
+            ...worker,
+            pool: workerPoolOf(worker).pool,
+          })),
+          pools,
+        });
+      }
+
+      // GET /v1/worker-pools — Phase 5 pool inventory (platform/GPU groups).
+      if (req.method === 'GET' && path === '/v1/worker-pools') {
+        const pools = await controlPlane.listWorkerPools();
+        return send(res, 200, { pools });
+      }
+
+      // --- Phase 6: project policies and usage reporting ----------------
+
+      // GET/PUT/DELETE /v1/policies?projectId=...
+      if (path === '/v1/policies') {
+        const projectId = url.searchParams.get('projectId');
+        if (!projectId) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'projectId query parameter is required',
+          );
+        }
+        if (req.method === 'GET') {
+          const policy = await controlPlane.getProjectPolicy(projectId);
+          return send(res, 200, { policy: policy ?? null });
+        }
+        if (req.method === 'PUT') {
+          const body = (await readBody(req, maxBody)) as
+            | Record<string, unknown>
+            | undefined;
+          if (
+            body &&
+            typeof body === 'object' &&
+            typeof body.projectId === 'string' &&
+            body.projectId !== projectId
+          ) {
+            return sendError(
+              res,
+              400,
+              'bad_request',
+              'body projectId does not match query parameter',
+            );
+          }
+          const policy = await controlPlane.putProjectPolicy(projectId, body);
+          return send(res, 200, { policy });
+        }
+        if (req.method === 'DELETE') {
+          const deleted = await controlPlane.deleteProjectPolicy(projectId);
+          return send(res, 200, { deleted });
+        }
+        return sendError(res, 404, 'not_found', 'unknown route');
+      }
+
+      // GET /v1/usage?projectId=&since=&until= — Phase 6 usage report
+      // (compute, model tokens/cost, verification, artifacts + quotas).
+      if (req.method === 'GET' && path === '/v1/usage') {
+        const projectId = url.searchParams.get('projectId');
+        if (!projectId) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'projectId query parameter is required',
+          );
+        }
+        const since = url.searchParams.get('since') ?? undefined;
+        const until = url.searchParams.get('until') ?? undefined;
+        if (since && Number.isNaN(Date.parse(since))) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'since must be an ISO timestamp',
+          );
+        }
+        if (until && Number.isNaN(Date.parse(until))) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'until must be an ISO timestamp',
+          );
+        }
+        const usage = await controlPlane.getProjectUsage(projectId, {
+          since,
+          until,
+        });
+        return send(res, 200, { usage });
+      }
+
       // GET /v1/metrics?projectId=... — Phase 7 productivity metrics over
       // the project's domain-event log (methodology documented in payload).
       if (req.method === 'GET' && path === '/v1/metrics') {
@@ -350,6 +455,7 @@ export function createApiServer(options: ApiServerOptions): Server {
               | 'unused-dependency'
               | 'security-advisory'
               | 'architecture-drift'
+              | 'test-quality'
               | null) ?? undefined,
         });
         return send(res, 200, { recommendations });
@@ -479,6 +585,95 @@ export function createApiServer(options: ApiServerOptions): Server {
         return send(res, 200, { memory });
       }
 
+      // --- Phase 6: architecture explorer (blueprint 04 §9) -----------
+
+      // GET /v1/architecture?projectId=... — stored graph summaries.
+      if (req.method === 'GET' && path === '/v1/architecture') {
+        const projectId = url.searchParams.get('projectId');
+        if (!projectId) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'projectId query parameter is required',
+          );
+        }
+        const graphs = await controlPlane.listArchitectureGraphs(projectId);
+        return send(res, 200, { graphs });
+      }
+
+      // GET /v1/architecture/graph?projectId=&repositoryId= — latest
+      // revision-pinned graph for one repository.
+      if (req.method === 'GET' && path === '/v1/architecture/graph') {
+        const projectId = url.searchParams.get('projectId');
+        const repositoryId = url.searchParams.get('repositoryId');
+        if (!projectId || !repositoryId) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'projectId and repositoryId query parameters are required',
+          );
+        }
+        const graph = await controlPlane.getArchitectureGraph({
+          projectId,
+          repositoryId,
+        });
+        if (!graph) {
+          return sendError(
+            res,
+            404,
+            'not_found',
+            'architecture graph not found',
+          );
+        }
+        return send(res, 200, { graph });
+      }
+
+      // GET /v1/architecture/impact?projectId=&repositoryId=&paths=a,b
+      // (repeated `path=` params are also accepted) — change-impact view
+      // over static import edges plus covering tests.
+      if (req.method === 'GET' && path === '/v1/architecture/impact') {
+        const projectId = url.searchParams.get('projectId');
+        const repositoryId = url.searchParams.get('repositoryId');
+        if (!projectId || !repositoryId) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'projectId and repositoryId query parameters are required',
+          );
+        }
+        const rawPaths = [
+          ...url.searchParams.getAll('path'),
+          ...(url.searchParams.get('paths')?.split(',') ?? []),
+        ]
+          .map(p => p.trim())
+          .filter(Boolean);
+        if (rawPaths.length === 0) {
+          return sendError(
+            res,
+            400,
+            'bad_request',
+            'paths query parameter is required',
+          );
+        }
+        const impact = await controlPlane.computeArchitectureImpact({
+          projectId,
+          repositoryId,
+          paths: rawPaths,
+        });
+        if (!impact) {
+          return sendError(
+            res,
+            404,
+            'not_found',
+            'architecture graph not found',
+          );
+        }
+        return send(res, 200, { impact });
+      }
+
       // GET /v1/approval-requests?status=pending&taskId=...
       // GET /v1/approval-requests/:id — request + bound candidate summary
       // POST /v1/approval-requests/:id/decision
@@ -527,7 +722,7 @@ export function createApiServer(options: ApiServerOptions): Server {
       }
 
       const taskMatch = path.match(
-        /^\/v1\/tasks\/([^/]+)(\/(events\/stream|events|cancel|plan|artifacts|approvals|approval-requests|publish))?$/,
+        /^\/v1\/tasks\/([^/]+)(\/(events\/stream|events|cancel|plan|artifacts|approvals|approval-requests|publish|trace))?$/,
       );
       if (taskMatch) {
         const taskId = decodeURIComponent(taskMatch[1]);
@@ -566,6 +761,23 @@ export function createApiServer(options: ApiServerOptions): Server {
             return sendError(res, 404, 'not_found', 'plan not found');
           }
           return send(res, 200, { plan });
+        }
+
+        if (req.method === 'GET' && sub === 'trace') {
+          // Tenant-scoped canonical task trace. A task from another project
+          // is indistinguishable from a missing task (404).
+          const projectId = url.searchParams.get('projectId');
+          if (!projectId) {
+            return sendError(
+              res,
+              400,
+              'bad_request',
+              'projectId query parameter is required',
+            );
+          }
+          const trace = await controlPlane.getTaskTrace(projectId, taskId);
+          if (!trace) throw new TaskNotFoundError(taskId);
+          return send(res, 200, { trace });
         }
 
         if (req.method === 'GET' && sub === 'artifacts') {
@@ -655,6 +867,17 @@ export function createApiServer(options: ApiServerOptions): Server {
       }
       if (error instanceof ValidationError) {
         return sendError(res, 400, 'validation_error', error.message);
+      }
+      if (error instanceof ArchitectureGraphValidationError) {
+        return sendError(res, 400, 'validation_error', error.message);
+      }
+      if (error instanceof ProjectPolicyValidationError) {
+        return sendError(res, 400, 'validation_error', error.message);
+      }
+      if (error instanceof ProjectPolicyViolationError) {
+        return error.code === 'quota_exceeded'
+          ? sendError(res, 429, 'quota_exceeded', error.message)
+          : sendError(res, 403, 'project_policy_violation', error.message);
       }
       if (
         error instanceof InvalidTransitionError ||

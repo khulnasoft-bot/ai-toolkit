@@ -7,3 +7,6 @@ export * from './verification-manifest';
 export * from './artifact';
 export * from './approval';
 export * from './approval-request';
+export * from './worker-profile';
+export * from './trace-context';
+export * from './task-trace';

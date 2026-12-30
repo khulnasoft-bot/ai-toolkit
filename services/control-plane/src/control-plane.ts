@@ -1,8 +1,13 @@
 import {
   ARTIFACT_SCHEMA_VERSION,
+  childTraceContext,
   createId,
+  createTraceContext,
   EVENT_SCHEMA_VERSION,
+  formatTraceparent,
   ID_PREFIXES,
+  isTerminalTaskStatus,
+  resolveTraceRoot,
   type ApprovalRequest,
   type ApprovalRequestDecision,
   type ApprovalRequestStatus,
@@ -14,6 +19,7 @@ import {
   type TaskArtifact,
   type TaskSpec,
   type TaskStatus,
+  type TaskTrace,
   type VerificationManifest,
 } from '@ai-toolkit/platform-contracts';
 import {
@@ -46,6 +52,43 @@ import {
   computeProjectMetrics,
   type ProjectProductivityReport,
 } from './metrics';
+import {
+  createInMemoryWorkerRegistry,
+  type WorkerRecord,
+  type WorkerRegistration,
+  type WorkerRegistry,
+} from './worker-registry';
+import {
+  computeArchitectureImpact,
+  createInMemoryArchitectureGraphStore,
+  type ArchitectureGraphSaveInput,
+  type ArchitectureGraphStore,
+  type ArchitectureGraphSummary,
+  type ArchitectureImpactReport,
+  type StoredArchitectureGraph,
+} from './architecture-graphs';
+import {
+  matchWorkers as matchWorkersForCapabilities,
+  summarizeWorkerPools,
+  type WorkerPoolSummary,
+} from './worker-pools';
+import {
+  PROJECT_POLICY_SCHEMA_VERSION,
+  ProjectPolicyViolationError,
+  createInMemoryProjectPolicyStore,
+  normalizeProjectId,
+  normalizeProjectPolicyInput,
+  type ProjectPolicy,
+  type ProjectPolicyStore,
+} from './project-policies';
+import {
+  computeProjectUsage,
+  resolveUsageWindow,
+  type ProjectUsageReport,
+  type ResolvedUsageWindow,
+  type UsageWindowOptions,
+} from './usage';
+import { computeTaskTrace } from './task-trace';
 
 /** Request handed to the injected publisher port. Structurally identical to
  *  the publisher service's `PublishRequest`. */
@@ -146,6 +189,25 @@ export interface ControlPlaneOptions {
   outbox?: {
     append(events: EventEnvelope[]): Promise<void>;
   };
+  /**
+   * Phase 5 worker registry. Defaults to an in-memory implementation;
+   * composition roots inject `createPostgresWorkerRegistry` when
+   * DATABASE_URL is set so inventory is shared across processes.
+   */
+  workerRegistry?: WorkerRegistry;
+  /**
+   * Phase 6 architecture explorer store. Defaults to an in-memory
+   * implementation; composition roots inject
+   * `createPostgresArchitectureGraphStore` when DATABASE_URL is set so
+   * scanner-published graphs are visible to the API/console.
+   */
+  architectureGraphs?: ArchitectureGraphStore;
+  /**
+   * Phase 6 project policy store. Defaults to an in-memory implementation;
+   * composition roots inject `createPostgresProjectPolicyStore` when
+   * DATABASE_URL is set so policies are shared across processes.
+   */
+  policies?: ProjectPolicyStore;
 }
 
 export interface ControlPlane {
@@ -161,6 +223,10 @@ export interface ControlPlane {
     input: RecordArtifactInput,
   ): Promise<TaskArtifact>;
   listArtifacts(taskId: string): Promise<TaskArtifact[]>;
+  getArtifact(
+    taskId: string,
+    artifactId: string,
+  ): Promise<TaskArtifact | undefined>;
   /**
    * Grants a publication approval bound to the task's verified candidate.
    * Only allowed once a verified candidate exists (`verified` or
@@ -267,6 +333,64 @@ export interface ControlPlane {
    * domain-event log (see `metrics.ts` for methodology).
    */
   getProjectMetrics(projectId: string): Promise<ProjectProductivityReport>;
+  /**
+   * Phase 5 worker registry: identity/capability registration + heartbeats
+   * with derived health (`online` | `stale` | `draining`).
+   */
+  registerWorker(input: WorkerRegistration): Promise<WorkerRecord>;
+  heartbeatWorker(workerId: string, ttlMs?: number): Promise<WorkerRecord>;
+  drainWorker(workerId: string): Promise<WorkerRecord | undefined>;
+  listWorkers(options?: { now?: Date }): Promise<WorkerRecord[]>;
+  /** Phase 5 pools: grouped worker inventory + capability-aware matching. */
+  listWorkerPools(options?: { now?: Date }): Promise<WorkerPoolSummary[]>;
+  matchWorkers(input: {
+    requiredCapabilities?: string[];
+    now?: Date;
+  }): Promise<WorkerRecord[]>;
+  /**
+   * Phase 6 project policies: tenant-scoped guardrails enforced on task
+   * submission (budgets, network policy, required capabilities, concurrency,
+   * quotas) and publication (forced approval). Workers also consult
+   * `getProjectPolicy(projectId).allowedProviders` for model routing.
+   */
+  getProjectPolicy(projectId: string): Promise<ProjectPolicy | undefined>;
+  putProjectPolicy(projectId: string, input: unknown): Promise<ProjectPolicy>;
+  deleteProjectPolicy(projectId: string): Promise<boolean>;
+  listProjectPolicies(): Promise<ProjectPolicy[]>;
+  /** Phase 6 usage reporting for a project (events + artifacts derived). */
+  getProjectUsage(
+    projectId: string,
+    options?: UsageWindowOptions,
+  ): Promise<ProjectUsageReport>;
+  /**
+   * Canonical task trace (task → plan → step → agent-run → model/tool call,
+   * plus verification and publication spans), tenant scoped: returns
+   * `undefined` when the task does not exist or belongs to another project.
+   */
+  getTaskTrace(
+    projectId: string,
+    taskId: string,
+  ): Promise<TaskTrace | undefined>;
+  /**
+   * Phase 6 architecture explorer: persist the latest graph for a project's
+   * repository (newer scan replaces the prior graph), list stored graphs,
+   * and answer change-impact queries against a revision-pinned graph.
+   */
+  recordArchitectureGraph(
+    input: ArchitectureGraphSaveInput,
+  ): Promise<ArchitectureGraphSummary>;
+  listArchitectureGraphs(
+    projectId?: string,
+  ): Promise<ArchitectureGraphSummary[]>;
+  getArchitectureGraph(input: {
+    projectId: string;
+    repositoryId: string;
+  }): Promise<StoredArchitectureGraph | undefined>;
+  computeArchitectureImpact(input: {
+    projectId: string;
+    repositoryId: string;
+    paths: string[];
+  }): Promise<ArchitectureImpactReport | undefined>;
 }
 
 const STATUS_EVENT: Partial<Record<TaskStatus, DomainEventType>> = {
@@ -314,13 +438,182 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
   const recommendationStore =
     options.intelligence?.recommendations ?? createRecommendationStore();
   const memoryStore = options.intelligence?.memories ?? createMemoryStore();
+  const workerRegistry =
+    options.workerRegistry ?? createInMemoryWorkerRegistry({ now: clock });
+  const architectureGraphs =
+    options.architectureGraphs ??
+    createInMemoryArchitectureGraphStore({ now: clock });
+  const policyStore =
+    options.policies ?? createInMemoryProjectPolicyStore({ now: clock });
+
+  async function computeUsageForProject(
+    projectId: string,
+    policy: ProjectPolicy | undefined,
+    windowOptions: UsageWindowOptions = {},
+  ): Promise<{ report: ProjectUsageReport; window: ResolvedUsageWindow }> {
+    const now = clock();
+    const window = resolveUsageWindow(policy, windowOptions, now);
+    const tasks = await store.listByProject(projectId);
+    const artifactsByTask = new Map<string, TaskArtifact[]>();
+    await Promise.all(
+      tasks.map(async task => {
+        artifactsByTask.set(
+          task.task.taskId,
+          await store.listArtifacts(task.task.taskId),
+        );
+      }),
+    );
+    const report = computeProjectUsage({
+      projectId,
+      tasks,
+      artifactsByTask,
+      now,
+      window,
+      policy,
+    });
+    return { report, window };
+  }
+
+  /**
+   * Applies the persisted project policy to a submission (fail closed):
+   * rejects disallowed network policies, caps budgets, merges required worker
+   * capabilities, forces publication approval, enforces concurrency and
+   * usage quotas.
+   */
+  async function applyPolicyToSubmit(
+    request: SubmitTaskRequest,
+  ): Promise<SubmitTaskRequest> {
+    const policy = await policyStore.get(request.projectId);
+    if (!policy) return request;
+
+    const networkPolicy =
+      request.constraints?.networkPolicy ?? 'deny_by_default';
+    if (
+      policy.allowedNetworkPolicies &&
+      !policy.allowedNetworkPolicies.includes(networkPolicy)
+    ) {
+      throw new ProjectPolicyViolationError(
+        `network policy "${networkPolicy}" is not allowed by project policy for ${request.projectId}`,
+        'policy_violation',
+        { allowedNetworkPolicies: policy.allowedNetworkPolicies },
+      );
+    }
+
+    let constraints = request.constraints
+      ? { ...request.constraints }
+      : undefined;
+    if (policy.maxTaskCostMicros !== undefined) {
+      if (
+        constraints?.maxCostMicros !== undefined &&
+        constraints.maxCostMicros > policy.maxTaskCostMicros
+      ) {
+        throw new ProjectPolicyViolationError(
+          `task maxCostMicros ${constraints.maxCostMicros} exceeds project policy cap ${policy.maxTaskCostMicros}`,
+          'policy_violation',
+          { maxTaskCostMicros: policy.maxTaskCostMicros },
+        );
+      }
+      constraints = {
+        ...constraints,
+        maxCostMicros: constraints?.maxCostMicros ?? policy.maxTaskCostMicros,
+      };
+    }
+    if (policy.maxTaskDeadlineSeconds !== undefined) {
+      if (
+        constraints?.deadlineSeconds !== undefined &&
+        constraints.deadlineSeconds > policy.maxTaskDeadlineSeconds
+      ) {
+        throw new ProjectPolicyViolationError(
+          `task deadlineSeconds ${constraints.deadlineSeconds} exceeds project policy cap ${policy.maxTaskDeadlineSeconds}`,
+          'policy_violation',
+          { maxTaskDeadlineSeconds: policy.maxTaskDeadlineSeconds },
+        );
+      }
+      constraints = {
+        ...constraints,
+        deadlineSeconds:
+          constraints?.deadlineSeconds ?? policy.maxTaskDeadlineSeconds,
+      };
+    }
+
+    const requiredCapabilities = [
+      ...new Set([
+        ...(request.requiredCapabilities ?? []),
+        ...(policy.requiredWorkerCapabilities ?? []),
+      ]),
+    ];
+    const baseApproval = request.approvalPolicy ?? {
+      mode: 'manual' as const,
+      publicationRequiresApproval: true,
+    };
+    const approvalPolicy = policy.requirePublicationApproval
+      ? { ...baseApproval, publicationRequiresApproval: true }
+      : baseApproval;
+
+    if (policy.maxConcurrentTasks !== undefined) {
+      const active = (await store.listByProject(request.projectId)).filter(
+        stored => !isTerminalTaskStatus(stored.task.status),
+      ).length;
+      if (active >= policy.maxConcurrentTasks) {
+        throw new ProjectPolicyViolationError(
+          `project concurrency limit reached (${active}/${policy.maxConcurrentTasks} active tasks)`,
+          'policy_violation',
+          { maxConcurrentTasks: policy.maxConcurrentTasks, active },
+        );
+      }
+    }
+
+    if (policy.quota) {
+      const { report, window } = await computeUsageForProject(
+        request.projectId,
+        policy,
+      );
+      if (report.quota && report.quota.exceeded.length > 0) {
+        throw new ProjectPolicyViolationError(
+          `project usage quota exhausted (${report.quota.exceeded.join(', ')})`,
+          'quota_exceeded',
+          {
+            exceeded: report.quota.exceeded,
+            limits: report.quota.limits,
+            used: report.quota.used,
+            window: report.quota.window,
+            since: window.since,
+          },
+        );
+      }
+    }
+
+    return {
+      ...request,
+      ...(constraints ? { constraints } : {}),
+      requiredCapabilities,
+      approvalPolicy,
+    };
+  }
+
+  /** Event span: every task event is a child span of the task root span. */
+  function eventTraceSpan(record: StoredTask): {
+    traceId: string;
+    spanId: string;
+    parentSpanId: string;
+  } {
+    const root = resolveTraceRoot(record.events, record.task.taskId);
+    const child = childTraceContext(formatTraceparent(root));
+    return {
+      traceId: root.traceId,
+      spanId: child.spanId,
+      parentSpanId: root.spanId,
+    };
+  }
 
   function envelope(
     record: StoredTask,
     eventType: DomainEventType,
     payload: Record<string, unknown>,
+    explicitSpan?: { traceId: string; spanId: string; parentSpanId?: string },
   ): EventEnvelope {
     const task = record.task;
+    const span = explicitSpan ?? eventTraceSpan(record);
     return {
       eventId: createId(ID_PREFIXES.event),
       eventType,
@@ -330,6 +623,9 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
       aggregateType: 'task',
       aggregateId: task.taskId,
       correlationId: task.taskId,
+      traceId: span.traceId,
+      spanId: span.spanId,
+      ...(span.parentSpanId ? { parentSpanId: span.parentSpanId } : {}),
       producer,
       payload: { status: task.status, version: task.version, ...payload },
     };
@@ -372,6 +668,7 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
       aggregateId,
       correlationId: task.taskId,
       causationId,
+      ...eventTraceSpan(record),
       producer,
       payload,
     };
@@ -645,9 +942,27 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
 
   const controlPlane: ControlPlane = {
     async submitTask(request) {
-      const task = createTask(request);
+      // Apply project policy only once the request carries a usable project
+      // id; malformed requests fall through to createTask's validation.
+      const effective =
+        typeof request?.projectId === 'string' && request.projectId.trim()
+          ? await applyPolicyToSubmit(request)
+          : request;
+      const task = createTask(effective);
       const record: StoredTask = { task, events: [] };
-      const event = envelope(record, 'task.submitted', {});
+      // The submitted event carries the task's root trace span; every later
+      // event, agent run, model call, tool call and verification span is
+      // parented under it.
+      const root = createTraceContext();
+      const event = envelope(
+        record,
+        'task.submitted',
+        {},
+        {
+          traceId: root.traceId,
+          spanId: root.spanId,
+        },
+      );
       if (store.insertWithEvents) {
         await store.insertWithEvents(record, [event]);
       } else {
@@ -972,8 +1287,10 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
       const approval = publishOptions.approvalId
         ? grants.find(a => a.approvalId === publishOptions.approvalId)
         : grants[grants.length - 1];
+      const policy = await policyStore.get(stored.task.projectId);
       const requiresApproval =
-        stored.task.approvalPolicy?.publicationRequiresApproval ?? true;
+        policy?.requirePublicationApproval === true ||
+        (stored.task.approvalPolicy?.publicationRequiresApproval ?? true);
       if (requiresApproval && !approval) {
         // Durable human intervention: leave a pending request bound to the
         // verified candidate so publication can be authorized later.
@@ -1108,6 +1425,90 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
     async getProjectMetrics(projectId) {
       const tasks = await store.listByProject(projectId);
       return computeProjectMetrics(projectId, tasks, clock().toISOString());
+    },
+
+    registerWorker: input => workerRegistry.register(input),
+
+    heartbeatWorker: (workerId, ttlMs) =>
+      workerRegistry.heartbeat(workerId, ttlMs),
+
+    drainWorker: workerId => workerRegistry.drain(workerId),
+
+    listWorkers: listOptions => workerRegistry.list(listOptions),
+
+    async listWorkerPools(listOptions) {
+      return summarizeWorkerPools(await workerRegistry.list(listOptions));
+    },
+
+    async matchWorkers(input) {
+      const workers = await workerRegistry.list({ now: input.now });
+      return matchWorkersForCapabilities(
+        workers,
+        input.requiredCapabilities ?? [],
+      );
+    },
+
+    async getProjectPolicy(projectId) {
+      return policyStore.get(normalizeProjectId(projectId));
+    },
+
+    async putProjectPolicy(projectId, input) {
+      const id = normalizeProjectId(projectId);
+      const normalized = normalizeProjectPolicyInput(input);
+      const policy: ProjectPolicy = {
+        ...normalized,
+        projectId: id,
+        schemaVersion: PROJECT_POLICY_SCHEMA_VERSION,
+        updatedAt: clock().toISOString(),
+      };
+      return policyStore.save(policy);
+    },
+
+    deleteProjectPolicy: projectId =>
+      policyStore.delete(normalizeProjectId(projectId)),
+
+    listProjectPolicies: () => policyStore.list(),
+
+    async getProjectUsage(projectId, usageOptions = {}) {
+      const id = normalizeProjectId(projectId);
+      const policy = await policyStore.get(id);
+      const { report } = await computeUsageForProject(id, policy, usageOptions);
+      return report;
+    },
+
+    async getTaskTrace(projectId, taskId) {
+      const stored = await store.get(taskId);
+      if (!stored || stored.task.projectId !== projectId) return undefined;
+      const [plan, artifacts] = await Promise.all([
+        store.getPlan(taskId),
+        store.listArtifacts(taskId),
+      ]);
+      return computeTaskTrace({
+        projectId,
+        stored,
+        plan,
+        artifacts,
+        now: clock(),
+      });
+    },
+
+    recordArchitectureGraph: input => architectureGraphs.save(input),
+
+    listArchitectureGraphs: projectId => architectureGraphs.list(projectId),
+
+    getArchitectureGraph: input =>
+      architectureGraphs.getLatest(input.projectId, input.repositoryId),
+
+    async computeArchitectureImpact(input) {
+      const stored = await architectureGraphs.getLatest(
+        input.projectId,
+        input.repositoryId,
+      );
+      if (!stored) return undefined;
+      return {
+        projectId: stored.projectId,
+        ...computeArchitectureImpact(stored.graph, input.paths),
+      };
     },
   };
 
