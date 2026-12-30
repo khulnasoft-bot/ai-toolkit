@@ -510,7 +510,6 @@ function App() {
             onClick={handleClear}
             className="h-8 px-3 text-xs text-destructive-foreground hover:bg-destructive/20"
           >
-            // @ts-ignore
             <Trash2 className="size-3.5" />
             Clear
           </Button>

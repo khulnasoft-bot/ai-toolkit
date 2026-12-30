@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-11-03T07:15:06.544Z",
+  "generatedAt": "2026-12-23T04:08:53.172Z",
   "sources": [
     {
       "id": "gateways",
@@ -21,7 +21,7 @@
       "kind": "registry",
       "path": "examples/registry.json",
       "entity": "Template",
-      "count": 26
+      "count": 0
     },
     {
       "id": "providers",

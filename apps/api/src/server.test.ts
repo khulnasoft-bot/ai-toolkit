@@ -358,4 +358,268 @@ describe('approval request API', () => {
     );
     expect(missing.status).toBe(404);
   });
+
+  it('GET /v1/approval-requests/:id returns the request and bound candidate', async () => {
+    const { controlPlane, url } = await startApi({
+      publisher: okPublisher,
+      repositoryPathFor: () => '/repos/svc',
+    });
+    const { task } = await controlPlane.submitTask(request);
+    await seedVerified(controlPlane, task.taskId);
+    await fetch(`${url}/v1/tasks/${task.taskId}/publish`, { method: 'POST' });
+
+    const listRes = await fetch(
+      `${url}/v1/approval-requests?taskId=${task.taskId}`,
+    );
+    const { requests } = (await listRes.json()) as {
+      requests: { requestId: string }[];
+    };
+
+    const detailRes = await fetch(
+      `${url}/v1/approval-requests/${requests[0]!.requestId}`,
+    );
+    expect(detailRes.status).toBe(200);
+    const body = (await detailRes.json()) as {
+      request: { requestId: string; action: string };
+      candidate: {
+        action: string;
+        candidateTreeSha?: string;
+        changedPaths?: string[];
+        verificationStatus?: string;
+        targetBranch?: string;
+      };
+    };
+    expect(body.request.requestId).toBe(requests[0]!.requestId);
+    expect(body.candidate.action).toBe('publication');
+    expect(body.candidate.candidateTreeSha).toBe(TREE_SHA);
+    expect(body.candidate.changedPaths).toEqual(['src/x.ts']);
+    expect(body.candidate.verificationStatus).toBe('verified');
+    expect(body.candidate.targetBranch).toBe('main');
+  });
+
+  it('GET /v1/approval-requests/:id returns 404 for unknown ids', async () => {
+    const { url } = await startApi();
+    const res = await fetch(`${url}/v1/approval-requests/apreq_nope`);
+    expect(res.status).toBe(404);
+  });
+});
+
+describe('audit API', () => {
+  it('returns tenant-scoped events across a project, oldest first', async () => {
+    const { controlPlane, url } = await startApi();
+    const { task: t1 } = await controlPlane.submitTask(request);
+    const { task: t2 } = await controlPlane.submitTask({
+      ...request,
+      projectId: 'proj_other',
+    });
+    await controlPlane.transition(t1.taskId, 'validating');
+    await controlPlane.transition(t1.taskId, 'queued');
+
+    const res = await fetch(`${url}/v1/audit?projectId=proj_1`);
+    expect(res.status).toBe(200);
+    const { events } = (await res.json()) as {
+      events: { eventType: string; aggregateId: string; projectId?: string }[];
+    };
+    // 'queued' has no canonical domain event — only mapped statuses emit.
+    expect(events.map(e => e.eventType)).toEqual([
+      'task.submitted',
+      'task.validated',
+    ]);
+    expect(events.every(e => e.aggregateId === t1.taskId)).toBe(true);
+    expect(t2.taskId).not.toBe(t1.taskId);
+  });
+
+  it('requires projectId and honours the limit', async () => {
+    const { controlPlane, url } = await startApi();
+    expect((await fetch(`${url}/v1/audit`)).status).toBe(400);
+
+    const { task } = await controlPlane.submitTask(request);
+    await controlPlane.transition(task.taskId, 'validating');
+    const res = await fetch(`${url}/v1/audit?projectId=proj_1&limit=1`);
+    expect(res.status).toBe(200);
+    const { events } = (await res.json()) as { events: unknown[] };
+    expect(events).toHaveLength(1);
+  });
+});
+
+describe('metrics API', () => {
+  it('returns project-scoped productivity metrics', async () => {
+    const { controlPlane, url } = await startApi();
+    const { task: t1 } = await controlPlane.submitTask(request);
+    await controlPlane.submitTask({ ...request, projectId: 'proj_other' });
+    await controlPlane.transition(t1.taskId, 'cancelled');
+
+    const res = await fetch(`${url}/v1/metrics?projectId=proj_1`);
+    expect(res.status).toBe(200);
+    const { metrics } = (await res.json()) as {
+      metrics: {
+        projectId: string;
+        tasks: number;
+        terminalTasks: number;
+        byStatus: Record<string, number>;
+        methodology: string;
+        perTask: { taskId: string; status: string }[];
+      };
+    };
+    expect(metrics.projectId).toBe('proj_1');
+    expect(metrics.tasks).toBe(1);
+    expect(metrics.terminalTasks).toBe(1);
+    expect(metrics.byStatus).toEqual({ cancelled: 1 });
+    expect(metrics.perTask[0]!.taskId).toBe(t1.taskId);
+    expect(metrics.methodology).toContain('domain-event');
+  });
+
+  it('requires projectId', async () => {
+    const { url } = await startApi();
+    expect((await fetch(`${url}/v1/metrics`)).status).toBe(400);
+  });
+});
+
+describe('intelligence API', () => {
+  const recBody = {
+    recommendationId: 'rec_1',
+    repositoryId: 'repo_1',
+    projectId: 'proj_1',
+    dedupeKey: 'missing-test:src/x.ts',
+    kind: 'missing-test-coverage',
+    title: 'No test coverage mapped for src/x.ts',
+    rationale: 'exported symbols, no test',
+    evidence: [{ kind: 'file', path: 'src/x.ts' }],
+    confidence: 'high',
+    sourceRevision: 'a'.repeat(40),
+    status: 'open',
+  };
+
+  it('upserts, lists, filters and decides recommendations', async () => {
+    const { url } = await startApi();
+
+    const bad = await fetch(`${url}/v1/recommendations`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ nope: true }),
+    });
+    expect(bad.status).toBe(400);
+
+    const up = await fetch(`${url}/v1/recommendations`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ recommendations: [recBody] }),
+    });
+    expect(up.status).toBe(201);
+
+    const list = await fetch(
+      `${url}/v1/recommendations?projectId=proj_1&status=open`,
+    );
+    const { recommendations } = (await list.json()) as {
+      recommendations: { recommendationId: string }[];
+    };
+    expect(recommendations).toHaveLength(1);
+
+    const decide = await fetch(
+      `${url}/v1/recommendations/${recommendations[0]!.recommendationId}/decision`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          status: 'dismissed',
+          decidedBy: 'alice',
+          reason: 'wontfix',
+        }),
+      },
+    );
+    expect(decide.status).toBe(200);
+    const { recommendation } = (await decide.json()) as {
+      recommendation: { status: string; decidedBy: string };
+    };
+    expect(recommendation.status).toBe('dismissed');
+    expect(recommendation.decidedBy).toBe('alice');
+
+    // Re-upserting the same dedupe key keeps the dismissal.
+    await fetch(`${url}/v1/recommendations`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        recommendations: [{ ...recBody, sourceRevision: 'b'.repeat(40) }],
+      }),
+    });
+    const relist = await fetch(`${url}/v1/recommendations?repositoryId=repo_1`);
+    const { recommendations: again } = (await relist.json()) as {
+      recommendations: { status: string; sourceRevision: string }[];
+    };
+    expect(again).toHaveLength(1);
+    expect(again[0]!.status).toBe('dismissed');
+    expect(again[0]!.sourceRevision).toBe('b'.repeat(40));
+
+    const missing = await fetch(`${url}/v1/recommendations/rec_nope/decision`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'acted', decidedBy: 'a' }),
+    });
+    expect(missing.status).toBe(404);
+  });
+
+  it('creates, lists, revalidates and retracts memories', async () => {
+    const { url } = await startApi();
+
+    const memBody = {
+      projectId: 'proj_1',
+      kind: 'fact',
+      content: 'auth uses JWT',
+      provenance: { sourceRevision: 'rev_a', sourcePath: 'src/auth.ts' },
+      revalidation: { policy: { type: 'until-revision-change' } },
+    };
+    const created = await fetch(`${url}/v1/memories`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(memBody),
+    });
+    expect(created.status).toBe(201);
+    const { memory } = (await created.json()) as {
+      memory: { memoryId: string };
+    };
+
+    const list = await fetch(`${url}/v1/memories?projectId=proj_1`);
+    const { memories } = (await list.json()) as {
+      memories: { memoryId: string }[];
+    };
+    expect(memories.map(m => m.memoryId)).toContain(memory.memoryId);
+
+    const rev = await fetch(
+      `${url}/v1/memories/${memory.memoryId}/revalidate`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ revision: 'rev_b' }),
+      },
+    );
+    expect(rev.status).toBe(200);
+    const { memory: revalidated } = (await rev.json()) as {
+      memory: { revalidation: { lastValidatedRevision?: string } };
+    };
+    expect(revalidated.revalidation.lastValidatedRevision).toBe('rev_b');
+
+    const badRev = await fetch(
+      `${url}/v1/memories/${memory.memoryId}/revalidate`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      },
+    );
+    expect(badRev.status).toBe(400);
+
+    const ret = await fetch(`${url}/v1/memories/${memory.memoryId}/retract`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ reason: 'superseded' }),
+    });
+    expect(ret.status).toBe(200);
+    const { memory: gone } = (await ret.json()) as {
+      memory: { status: string; retractionReason?: string };
+    };
+    expect(gone.status).toBe('retracted');
+    expect(gone.retractionReason).toBe('superseded');
+
+    expect((await fetch(`${url}/v1/memories`)).status).toBe(400);
+  });
 });

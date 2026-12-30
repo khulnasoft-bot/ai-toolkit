@@ -1,7 +1,11 @@
 import type { PlanGraph, PlanStep } from './types';
 import { PlanValidationError } from './types';
+import { READ_ONLY_ROLES } from './role-contracts';
 
-/** Validates a plan DAG: unique ids, known deps, acyclic, ≥1 step. */
+/** Validates a plan DAG: unique ids, known deps, acyclic, ≥1 step. Steps
+ *  flagged `parallelSafe` must use a read-only role — anything else would
+ *  allow concurrent shared-workspace edits (roadmap Phase 4 conflict
+ *  control). */
 export function validatePlan(plan: PlanGraph): void {
   if (!plan.steps.length) {
     throw new PlanValidationError('plan has no steps');
@@ -12,6 +16,11 @@ export function validatePlan(plan: PlanGraph): void {
       throw new PlanValidationError(`duplicate step id ${step.stepId}`);
     }
     ids.add(step.stepId);
+    if (step.parallelSafe === true && !READ_ONLY_ROLES.has(step.role)) {
+      throw new PlanValidationError(
+        `step ${step.stepId} (${step.role}) is parallelSafe but not a read-only role`,
+      );
+    }
   }
   for (const step of plan.steps) {
     for (const dep of step.dependsOn) {

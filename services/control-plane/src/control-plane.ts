@@ -23,11 +23,29 @@ import {
   ValidationError,
 } from '@ai-toolkit/platform-domain';
 import {
+  AGENT_REVIEW_ARTIFACT_KIND,
+  AGENT_RUNS_ARTIFACT_KIND,
+  REVIEWER_ROLES,
+  WRITER_STEP_KINDS,
   createHeuristicPlanner,
+  type AgentReviewRecord,
+  type AgentRunsRecord,
   type PlanGraph,
   type TaskPlanner,
 } from '@ai-toolkit/platform-agent-planner';
+import {
+  createMemoryStore,
+  createRecommendationStore,
+  type EngineeringRecommendation,
+  type MemoryEntry,
+  type MemoryStore,
+  type RecommendationStore,
+} from '@ai-toolkit/platform-intelligence';
 import type { StoredApproval, StoredTask, TaskStore } from './task-store';
+import {
+  computeProjectMetrics,
+  type ProjectProductivityReport,
+} from './metrics';
 
 /** Request handed to the injected publisher port. Structurally identical to
  *  the publisher service's `PublishRequest`. */
@@ -107,6 +125,27 @@ export interface ControlPlaneOptions {
    * `decideApprovalRequest` when the decision does not supply `expiresAt`.
    */
   approvalValidityMs?: number;
+  /**
+   * Phase 7 intelligence stores. Defaults to in-memory implementations;
+   * composition roots inject `createPostgresIntelligenceStores` results when
+   * DATABASE_URL is set.
+   */
+  intelligence?: {
+    recommendations?: RecommendationStore;
+    memories?: MemoryStore;
+  };
+  /**
+   * Generic producer-side outbox for non-task aggregate envelopes
+   * (`createPostgresOutbox`). When set, lifecycle signals that originate
+   * outside the task aggregate — verification completion and publication
+   * outcomes — are additionally appended under their own aggregate type/id
+   * so consumers can subscribe per-aggregate. The task-aggregate event
+   * remains the authoritative durable record; aggregate fan-out is
+   * best-effort and never fails the operation.
+   */
+  outbox?: {
+    append(events: EventEnvelope[]): Promise<void>;
+  };
 }
 
 export interface ControlPlane {
@@ -177,6 +216,57 @@ export interface ControlPlane {
     to: TaskStatus,
     payload?: Record<string, unknown>,
   ): Promise<StoredTask>;
+  /**
+   * Phase 7 intelligence: upsert derived recommendations (dedupe-keyed,
+   * dispositions preserved), list/query them, and record explicit
+   * dismiss/act decisions.
+   */
+  upsertRecommendations(
+    input: Array<
+      Omit<EngineeringRecommendation, 'createdAt' | 'updatedAt'> & {
+        createdAt?: string;
+      }
+    >,
+  ): Promise<EngineeringRecommendation[]>;
+  listRecommendations(filter?: {
+    repositoryId?: string;
+    projectId?: string;
+    status?: EngineeringRecommendation['status'];
+    kind?: EngineeringRecommendation['kind'];
+  }): Promise<EngineeringRecommendation[]>;
+  decideRecommendation(
+    recommendationId: string,
+    decision: {
+      status: Exclude<EngineeringRecommendation['status'], 'open'>;
+      decidedBy: string;
+      reason?: string;
+    },
+  ): Promise<EngineeringRecommendation | undefined>;
+  /** Project memories with provenance + revalidation policy. */
+  addMemory(input: {
+    projectId: string;
+    kind: MemoryEntry['kind'];
+    content: string;
+    provenance: MemoryEntry['provenance'];
+    revalidation: MemoryEntry['revalidation'];
+  }): Promise<MemoryEntry>;
+  listMemories(
+    projectId: string,
+    filter?: { status?: MemoryEntry['status'] },
+  ): Promise<MemoryEntry[]>;
+  revalidateMemory(
+    memoryId: string,
+    revision: string,
+  ): Promise<MemoryEntry | undefined>;
+  retractMemory(
+    memoryId: string,
+    reason?: string,
+  ): Promise<MemoryEntry | undefined>;
+  /**
+   * Phase 7 productivity metrics for a project, computed from the durable
+   * domain-event log (see `metrics.ts` for methodology).
+   */
+  getProjectMetrics(projectId: string): Promise<ProjectProductivityReport>;
 }
 
 const STATUS_EVENT: Partial<Record<TaskStatus, DomainEventType>> = {
@@ -184,6 +274,7 @@ const STATUS_EVENT: Partial<Record<TaskStatus, DomainEventType>> = {
   validating: 'task.validated',
   planning: 'task.planned',
   running: 'task.started',
+  needs_changes: 'task.changes_requested',
   cancelled: 'task.cancelled',
   failed: 'task.failed',
 };
@@ -220,6 +311,9 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
     identity: 'local',
   };
   const clock = options.now ?? (() => new Date());
+  const recommendationStore =
+    options.intelligence?.recommendations ?? createRecommendationStore();
+  const memoryStore = options.intelligence?.memories ?? createMemoryStore();
 
   function envelope(
     record: StoredTask,
@@ -250,6 +344,42 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
     await store.appendEvents(record.task.taskId, [event]);
     record.events = [...record.events, event];
     return event;
+  }
+
+  /**
+   * Appends a non-task aggregate envelope (verification, draft-pr,
+   * publication) to the generic outbox, causally linked to the task event
+   * that triggered it. Best-effort: the task-aggregate event is already
+   * durable, so a fan-out failure must not fail the operation.
+   */
+  async function emitAggregateEnvelope(
+    record: StoredTask,
+    aggregateType: string,
+    aggregateId: string,
+    eventType: DomainEventType,
+    payload: Record<string, unknown>,
+    causationId?: string,
+  ): Promise<void> {
+    if (!options.outbox) return;
+    const task = record.task;
+    const event: EventEnvelope = {
+      eventId: createId(ID_PREFIXES.event),
+      eventType,
+      schemaVersion: EVENT_SCHEMA_VERSION,
+      occurredAt: clock().toISOString(),
+      projectId: task.projectId,
+      aggregateType,
+      aggregateId,
+      correlationId: task.taskId,
+      causationId,
+      producer,
+      payload,
+    };
+    try {
+      await options.outbox.append([event]);
+    } catch {
+      // Fan-out is auxiliary; the task-aggregate event remains authoritative.
+    }
   }
 
   async function persistTransition(
@@ -400,6 +530,119 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
     });
   }
 
+  function parseReviewRecord(
+    artifact: TaskArtifact,
+  ): AgentReviewRecord | undefined {
+    if (!artifact.content) return undefined;
+    try {
+      const parsed = JSON.parse(artifact.content) as AgentReviewRecord;
+      if (
+        typeof parsed.stepId !== 'string' ||
+        typeof parsed.role !== 'string' ||
+        typeof parsed.disposition?.verdict !== 'string'
+      ) {
+        return undefined;
+      }
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function parseRunsRecord(
+    artifact: TaskArtifact,
+  ): AgentRunsRecord | undefined {
+    if (!artifact.content) return undefined;
+    try {
+      const parsed = JSON.parse(artifact.content) as AgentRunsRecord;
+      if (!Array.isArray(parsed.runs)) return undefined;
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Independent-review gate (roadmap Phase 4): when the task's plan
+   * contained review steps, publication requires review evidence artifacts
+   * bound to the *exact* candidate tree — at least one approving
+   * disposition from a reviewer role, no `request_changes`, and no
+   * self-review (a review run that also performed writer-kind work).
+   * Evidence for any other candidate is ignored; missing evidence fails
+   * closed.
+   */
+  async function assertIndependentReviewEvidence(
+    taskId: string,
+    manifest: VerificationManifest,
+  ): Promise<void> {
+    const candidateTreeSha = manifest.repository.candidateTreeSha;
+    const artifacts = await store.listArtifacts(taskId);
+    const reviews = artifacts
+      .filter(
+        a =>
+          a.kind === AGENT_REVIEW_ARTIFACT_KIND &&
+          a.metadata?.candidateTreeSha === candidateTreeSha,
+      )
+      .map(parseReviewRecord)
+      .filter((r): r is AgentReviewRecord => r !== undefined);
+    const runsArtifact = [...artifacts]
+      .reverse()
+      .find(
+        a =>
+          a.kind === AGENT_RUNS_ARTIFACT_KIND &&
+          a.metadata?.candidateTreeSha === candidateTreeSha,
+      );
+    const runs = runsArtifact ? parseRunsRecord(runsArtifact) : undefined;
+
+    if (reviews.length === 0) {
+      throw new IndependentReviewError(
+        taskId,
+        'plan includes review steps but no review evidence is bound to this candidate',
+      );
+    }
+    if (reviews.some(r => r.disposition.verdict === 'request_changes')) {
+      throw new IndependentReviewError(
+        taskId,
+        'an independent reviewer requested changes on this candidate',
+      );
+    }
+    const approving = reviews.filter(
+      r => r.disposition.verdict === 'approve' && REVIEWER_ROLES.has(r.role),
+    );
+    if (approving.length === 0) {
+      throw new IndependentReviewError(
+        taskId,
+        'no approving disposition from a reviewer role for this candidate',
+      );
+    }
+    // Self-review guard: writer-kind steps and their agent runs must not
+    // overlap with the approving review's step or agent run.
+    const writerStepIds = new Set(
+      (runs?.runs ?? [])
+        .filter(r => WRITER_STEP_KINDS.has(r.kind))
+        .map(r => r.stepId),
+    );
+    const writerRunIds = new Set(
+      (runs?.runs ?? [])
+        .filter(r => WRITER_STEP_KINDS.has(r.kind) && r.agentRunId)
+        .map(r => r.agentRunId as string),
+    );
+    for (const review of approving) {
+      if (writerStepIds.has(review.stepId)) {
+        throw new IndependentReviewError(
+          taskId,
+          `review step ${review.stepId} also performed writer-kind work`,
+        );
+      }
+      if (review.agentRunId && writerRunIds.has(review.agentRunId)) {
+        throw new IndependentReviewError(
+          taskId,
+          `review agent run ${review.agentRunId} also performed writer-kind work`,
+        );
+      }
+    }
+  }
+
   const controlPlane: ControlPlane = {
     async submitTask(request) {
       const task = createTask(request);
@@ -473,12 +716,25 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
         try {
           const manifest = JSON.parse(artifact.content) as VerificationManifest;
           if (manifest?.manifestId && manifest?.verification?.status) {
-            await emitEvent(stored, 'verification.completed', {
+            const payload = {
               manifestId: manifest.manifestId,
               verificationStatus: manifest.verification.status,
               candidateTreeSha: manifest.repository?.candidateTreeSha,
               candidateArtifactId: manifest.candidate?.artifactId,
-            });
+            };
+            const event = await emitEvent(
+              stored,
+              'verification.completed',
+              payload,
+            );
+            await emitAggregateEnvelope(
+              stored,
+              'verification',
+              manifest.manifestId,
+              'verification.completed',
+              payload,
+              event.eventId,
+            );
             if (manifest.verification.status === 'verified') {
               await emitEvent(stored, 'candidate.verified', {
                 manifestId: manifest.manifestId,
@@ -730,6 +986,14 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
         );
       }
 
+      // Independent review evidence (Phase 4): plans with review steps may
+      // only publish a candidate carrying approving review artifacts bound
+      // to this exact tree — agent self-report is not review evidence.
+      const taskPlan = await store.getPlan(taskId);
+      if (taskPlan?.steps.some(s => s.kind === 'review')) {
+        await assertIndependentReviewEvidence(taskId, manifest);
+      }
+
       // verified → awaiting_publication_authorization before invoking the
       // publisher so the task records that publication was requested.
       let current = stored;
@@ -753,11 +1017,20 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
       });
 
       if (!result.ok) {
-        await emitEvent(current, 'publication.rejected', {
+        const payload = {
           manifestId: manifest.manifestId,
           reason: result.reason,
           detail: result.detail,
-        });
+        };
+        const event = await emitEvent(current, 'publication.rejected', payload);
+        await emitAggregateEnvelope(
+          current,
+          'publication',
+          manifest.manifestId,
+          'publication.rejected',
+          payload,
+          event.eventId,
+        );
         return result;
       }
 
@@ -769,11 +1042,20 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
         current,
         transitionTask(current.task, 'completed', current.task.version),
       );
-      await emitEvent(current, 'draft_pr.created', {
+      const payload = {
         pr: result.pr,
         auditEventId: result.auditEventId,
         manifestId: manifest.manifestId,
-      });
+      };
+      const event = await emitEvent(current, 'draft_pr.created', payload);
+      await emitAggregateEnvelope(
+        current,
+        'draft-pr',
+        result.pr.prId,
+        'draft_pr.created',
+        payload,
+        event.eventId,
+      );
       return result;
     },
 
@@ -794,6 +1076,33 @@ export function createControlPlane(options: ControlPlaneOptions): ControlPlane {
         }
       }
       return updated;
+    },
+
+    async upsertRecommendations(input) {
+      const out: EngineeringRecommendation[] = [];
+      for (const rec of input) {
+        out.push(await recommendationStore.upsert(rec));
+      }
+      return out;
+    },
+
+    listRecommendations: filter => recommendationStore.list(filter),
+
+    decideRecommendation: (recommendationId, decision) =>
+      recommendationStore.decide(recommendationId, decision),
+
+    addMemory: input => memoryStore.add(input),
+
+    listMemories: (projectId, filter) => memoryStore.list(projectId, filter),
+
+    revalidateMemory: (memoryId, revision) =>
+      memoryStore.revalidate(memoryId, revision),
+
+    retractMemory: (memoryId, reason) => memoryStore.retract(memoryId, reason),
+
+    async getProjectMetrics(projectId) {
+      const tasks = await store.listByProject(projectId);
+      return computeProjectMetrics(projectId, tasks, clock().toISOString());
     },
   };
 
@@ -822,6 +1131,15 @@ export class ApprovalStateError extends Error {
         (detail ? `: ${detail}` : ''),
     );
     this.name = 'ApprovalStateError';
+  }
+}
+
+/** Publish blocked because independent-review evidence is missing,
+ *  non-approving, stale, or self-issued for the candidate. */
+export class IndependentReviewError extends Error {
+  constructor(taskId: string, detail: string) {
+    super(`Cannot publish task ${taskId}: ${detail}`);
+    this.name = 'IndependentReviewError';
   }
 }
 

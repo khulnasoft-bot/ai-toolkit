@@ -1,4 +1,5 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import {
   acquireSnapshot,
   type RepositorySnapshot,
@@ -51,6 +52,8 @@ export interface IndexRemoteJobResult extends IndexJobResult {
 
 export interface RepositoryIndexer {
   resolveHead(rootPath: string): string | undefined;
+  /** `git ls-remote` resolution for remote scan sources. */
+  resolveRemoteHead(url: string, ref?: string): Promise<string | undefined>;
   run(job: IndexJobRequest): Promise<IndexJobResult>;
   /** Clone-at-SHA snapshot acquisition; caller owns `dispose()`. */
   acquire(request: SnapshotRequest): Promise<RepositorySnapshot>;
@@ -61,12 +64,35 @@ export interface RepositoryIndexer {
   indexRemote(job: IndexRemoteJobRequest): Promise<IndexRemoteJobResult>;
 }
 
+const execFileAsync = promisify(execFile);
+
 function resolveHead(rootPath: string): string | undefined {
   try {
     return execFileSync('git', ['-C', rootPath, 'rev-parse', 'HEAD'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolves a remote ref (default `HEAD`) to a commit SHA via
+ * `git ls-remote` — no clone required. Used by scan runners to pin
+ * snapshots at the current head before indexing.
+ */
+export async function resolveRemoteHead(
+  url: string,
+  ref = 'HEAD',
+): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync('git', ['ls-remote', url, ref], {
+      timeout: 60_000,
+    });
+    // ls-remote output: "<sha>\t<ref>" — take the first line's sha.
+    const sha = stdout.trim().split(/\s+/)[0];
+    return sha && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha) ? sha : undefined;
   } catch {
     return undefined;
   }
@@ -93,6 +119,7 @@ export function createRepositoryIndexer(
 ): RepositoryIndexer {
   return {
     resolveHead,
+    resolveRemoteHead,
 
     async run(job) {
       const indexOptions: IndexRepositoryOptions = {

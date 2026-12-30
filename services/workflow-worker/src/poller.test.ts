@@ -10,13 +10,21 @@ function deferred<T = unknown>() {
   return { promise, resolve };
 }
 
-function storeWith(statuses: Record<string, string[]>) {
+function storeWith(
+  statuses: Record<
+    string,
+    Array<string | { taskId: string; requiredCapabilities?: string[] }>
+  >,
+) {
   return {
     async listByStatus(status: string): Promise<StoredTask[]> {
-      return (statuses[status] ?? []).map(taskId => ({
-        task: { taskId, status } as StoredTask['task'],
-        events: [],
-      }));
+      return (statuses[status] ?? []).map(entry => {
+        const spec = typeof entry === 'string' ? { taskId: entry } : entry;
+        return {
+          task: { status, ...spec } as StoredTask['task'],
+          events: [],
+        };
+      });
     },
   };
 }
@@ -85,6 +93,51 @@ describe('createTaskPoller', () => {
     expect(calls).toBe(1);
     expect(errors).toEqual(['bad:boom']);
     expect(poller.inFlight()).toBe(0);
+    await poller.stop();
+  });
+
+  it('skips tasks whose requiredCapabilities the worker did not declare', async () => {
+    const started: string[] = [];
+    const gate = deferred();
+    const poller = createTaskPoller({
+      store: storeWith({
+        submitted: [
+          'plain',
+          { taskId: 'linux-only', requiredCapabilities: ['linux'] },
+          { taskId: 'gpu-only', requiredCapabilities: ['gpu'] },
+        ],
+      }),
+      runTask: async taskId => {
+        started.push(taskId);
+        await gate.promise;
+      },
+      capabilities: ['linux'],
+      concurrency: 3,
+    });
+
+    expect(await poller.pollOnce()).toBe(2);
+    expect(started.sort()).toEqual(['linux-only', 'plain']);
+    gate.resolve();
+    await poller.stop();
+  });
+
+  it('claims every task when capabilities are unset', async () => {
+    const started: string[] = [];
+    const gate = deferred();
+    const poller = createTaskPoller({
+      store: storeWith({
+        submitted: [{ taskId: 'gpu', requiredCapabilities: ['gpu'] }],
+      }),
+      runTask: async taskId => {
+        started.push(taskId);
+        await gate.promise;
+      },
+      concurrency: 1,
+    });
+
+    expect(await poller.pollOnce()).toBe(1);
+    expect(started).toEqual(['gpu']);
+    gate.resolve();
     await poller.stop();
   });
 

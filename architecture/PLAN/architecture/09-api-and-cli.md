@@ -6,29 +6,29 @@ Use a versioned REST API initially, with server-sent events or WebSocket subscri
 
 ### Resource endpoints
 
-| Method | Endpoint                                | Purpose                                 |
-| ------ | --------------------------------------- | --------------------------------------- |
-| POST   | `/v1/projects`                          | Create project                          |
-| GET    | `/v1/projects/{projectId}`              | Read project                            |
-| POST   | `/v1/projects/{projectId}/repositories` | Connect repository                      |
-| POST   | `/v1/repositories/{repositoryId}/index` | Request indexing                        |
-| GET    | `/v1/repositories/{repositoryId}/graph` | Retrieve architecture graph             |
-| POST   | `/v1/tasks`                             | Submit engineering task                 |
-| GET    | `/v1/tasks/{taskId}`                    | Read task state                         |
-| POST   | `/v1/tasks/{taskId}/cancel`             | Cancel task                             |
-| POST   | `/v1/tasks/{taskId}/plan`               | Create and persist a plan preview       |
-| GET    | `/v1/tasks/{taskId}/plan`               | Retrieve the task's plan                |
-| GET    | `/v1/tasks/{taskId}/events`             | Read task event snapshot                |
-| GET    | `/v1/tasks/{taskId}/events/stream`      | SSE stream of task events               |
-| GET    | `/v1/tasks/{taskId}/artifacts`          | List candidate/evidence artifacts       |
-| POST   | `/v1/tasks/{taskId}/approvals`          | Grant/reject scoped approval            |
-| GET    | `/v1/tasks/{taskId}/approval-requests`  | List approval requests for a task       |
-| POST   | `/v1/tasks/{taskId}/approval-requests`  | Request publication approval            |
+| Method | Endpoint                                | Purpose                                      |
+| ------ | --------------------------------------- | -------------------------------------------- |
+| POST   | `/v1/projects`                          | Create project                               |
+| GET    | `/v1/projects/{projectId}`              | Read project                                 |
+| POST   | `/v1/projects/{projectId}/repositories` | Connect repository                           |
+| POST   | `/v1/repositories/{repositoryId}/index` | Request indexing                             |
+| GET    | `/v1/repositories/{repositoryId}/graph` | Retrieve architecture graph                  |
+| POST   | `/v1/tasks`                             | Submit engineering task                      |
+| GET    | `/v1/tasks/{taskId}`                    | Read task state                              |
+| POST   | `/v1/tasks/{taskId}/cancel`             | Cancel task                                  |
+| POST   | `/v1/tasks/{taskId}/plan`               | Create and persist a plan preview            |
+| GET    | `/v1/tasks/{taskId}/plan`               | Retrieve the task's plan                     |
+| GET    | `/v1/tasks/{taskId}/events`             | Read task event snapshot                     |
+| GET    | `/v1/tasks/{taskId}/events/stream`      | SSE stream of task events                    |
+| GET    | `/v1/tasks/{taskId}/artifacts`          | List candidate/evidence artifacts            |
+| POST   | `/v1/tasks/{taskId}/approvals`          | Grant/reject scoped approval                 |
+| GET    | `/v1/tasks/{taskId}/approval-requests`  | List approval requests for a task            |
+| POST   | `/v1/tasks/{taskId}/approval-requests`  | Request publication approval                 |
 | GET    | `/v1/approval-requests`                 | List approval requests (`?status`,`?taskId`) |
-| POST   | `/v1/approval-requests/{id}/decision`   | Approve/reject a pending request        |
-| POST   | `/v1/tasks/{taskId}/publish`            | Request authorized draft-PR publication |
-| GET    | `/v1/workers`                           | Admin worker inventory                  |
-| GET    | `/v1/audit-events`                      | Authorized audit query                  |
+| POST   | `/v1/approval-requests/{id}/decision`   | Approve/reject a pending request             |
+| POST   | `/v1/tasks/{taskId}/publish`            | Request authorized draft-PR publication      |
+| GET    | `/v1/workers`                           | Admin worker inventory                       |
+| GET    | `/v1/audit-events`                      | Authorized audit query                       |
 
 Use idempotency keys for task creation and any endpoint causing external side effects.
 
@@ -50,7 +50,7 @@ approval request bound to the verified manifest; requests can also be created
 explicitly and are idempotent per candidate. Requests carry the bound
 repository/base/candidate-tree/target-branch/manifest snapshot, an optional
 decision deadline, and transition `pending → approved | rejected | expired`.
-`POST .../decision` re-validates the binding against the *current* verified
+`POST .../decision` re-validates the binding against the _current_ verified
 manifest — a superseded candidate fails closed — and an approval grants a
 fully bound, single-use `PublicationApproval`. Pending requests past
 `expiresAt` lazily transition to `expired` on read.

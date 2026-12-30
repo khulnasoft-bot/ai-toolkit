@@ -3,10 +3,23 @@ import {
   ID_PREFIXES,
   isTerminalTaskStatus,
   type AgentOutcome,
+  type EventEnvelope,
   type TaskSpec,
   type TaskStatus,
+  type VerificationManifest,
 } from '@ai-toolkit/platform-contracts';
 import {
+  AGENT_REVIEW_ARTIFACT_KIND,
+  AGENT_RUNS_ARTIFACT_KIND,
+  buildStepInput,
+  parseReviewDisposition,
+  type AgentReviewRecord,
+  type AgentRunsRecord,
+  type AgentRunRecord,
+  type PlanContext,
+  type PlanStepAgentInput,
+  type UpstreamStepResult,
+  type AgentRole,
   createHeuristicPlanner,
   type PlanGraph,
   type PlanStep,
@@ -20,6 +33,7 @@ import {
 import {
   createModelRouter,
   type ModelRouter,
+  type RouteRequest,
 } from '@ai-toolkit/platform-model-router';
 import type { ModelPort } from '@ai-toolkit/platform-model-adapters';
 import {
@@ -153,6 +167,12 @@ export interface WorkerDeps {
   /** Model ports keyed by modelRef; router picks among registered descriptors. */
   models: Record<string, ModelPort>;
   router?: ModelRouter;
+  /**
+   * Per-role routing hints merged over the base route request
+   * (`['text','tools']`) when no `PlanStep.modelRef` pin is set — e.g.
+   * `{ 'independent-reviewer': { minQualityTier: 3 } }`.
+   */
+  roleRouteHints?: Partial<Record<AgentRole, RouteRequest>>;
   tools?: ToolRegistry;
   agentRuntime?: AgentRuntime;
   planner?: TaskPlanner;
@@ -171,7 +191,64 @@ export interface WorkerDeps {
   /** Consecutive repair cycles allowed to produce an identical candidate
    *  tree before the task fails as no-progress (default 1). */
   maxNoProgressRepairs?: number;
+  /** Deterministic crash-injection hook (tests/dev only). Invoked at fixed
+   *  points during task execution; implementations may throw, kill the
+   *  process, or record the point. Never set in production paths. */
+  crashHook?: (
+    point: WorkerCrashPoint,
+    detail?: Record<string, unknown>,
+  ) => void;
   now?: () => Date;
+}
+
+/** Points where `WorkerDeps.crashHook` may fire during `runTask`. */
+export type WorkerCrashPoint =
+  | 'before_agent_run'
+  | 'after_agent_run'
+  | 'before_verify'
+  | 'model_call'
+  | 'tool_request'
+  | 'tool_result'
+  | 'budget_exceeded'
+  | 'cancelled';
+
+/** Repair-loop counters persisted inside transition event payloads so a
+ *  resumed task restores the exact bounded-repair state (OPEN-ISSUES #1). */
+interface RepairSnapshot {
+  cycle: number;
+  noProgressStreak: number;
+  lastCandidateTreeSha?: string;
+}
+
+function repairSnapshotOf(payload: unknown): RepairSnapshot | undefined {
+  const repair = (payload as { repair?: RepairSnapshot } | undefined)?.repair;
+  if (
+    repair &&
+    typeof repair === 'object' &&
+    typeof repair.cycle === 'number' &&
+    typeof repair.noProgressStreak === 'number'
+  ) {
+    return {
+      cycle: repair.cycle,
+      noProgressStreak: repair.noProgressStreak,
+      lastCandidateTreeSha:
+        typeof repair.lastCandidateTreeSha === 'string'
+          ? repair.lastCandidateTreeSha
+          : undefined,
+    };
+  }
+  return undefined;
+}
+
+/** Newest persisted repair snapshot in the task's event log, if any. */
+function latestRepairState(
+  events: EventEnvelope[],
+): RepairSnapshot | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const repair = repairSnapshotOf(events[i].payload);
+    if (repair) return repair;
+  }
+  return undefined;
 }
 
 export interface TaskRunResult {
@@ -197,12 +274,23 @@ export function createWorkflowWorker(deps: WorkerDeps) {
   const leases = deps.leases ?? createLeaseManager(now);
   const workspaceBackend = deps.workspaceBackend ?? createGitWorktreeBackend();
 
-  function modelFor(task: TaskSpec): { model: ModelPort; modelRef: string } {
-    const decision = router.route({ requiredCapabilities: ['text', 'tools'] });
-    const model = deps.models[decision.modelRef];
-    if (!model)
-      throw new Error(`no ModelPort registered for ${decision.modelRef}`);
-    return { model, modelRef: decision.modelRef };
+  /** Resolves the ModelPort for one plan step: an explicit
+   *  `PlanStep.modelRef` pin wins; otherwise the router picks among
+   *  registered descriptors using the base request plus any per-role
+   *  hints from `WorkerDeps.roleRouteHints`. */
+  function modelForStep(step: PlanStep): {
+    model: ModelPort;
+    modelRef: string;
+  } {
+    const modelRef =
+      step.modelRef ??
+      router.route({
+        requiredCapabilities: ['text', 'tools'],
+        ...deps.roleRouteHints?.[step.role],
+      }).modelRef;
+    const model = deps.models[modelRef];
+    if (!model) throw new Error(`no ModelPort registered for ${modelRef}`);
+    return { model, modelRef };
   }
 
   function makeRuntime(
@@ -223,6 +311,15 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         },
         { role: 'user', content: JSON.stringify(assignment.input) },
       ],
+      onEvent: event => {
+        // Forward agent-runtime lifecycle events to the crash-injection
+        // hook so tests can kill the worker deterministically mid-run
+        // (e.g. on the first `model_call`, before any tool executes).
+        deps.crashHook?.(event.type, {
+          taskId: 'assignment' in event ? event.assignment.taskId : undefined,
+          stepId: 'assignment' in event ? event.assignment.stepId : undefined,
+        });
+      },
     });
   }
 
@@ -276,6 +373,22 @@ export function createWorkflowWorker(deps: WorkerDeps) {
       artifactIds: [],
     };
 
+    // Restore the bounded-repair counters from the task's persisted event
+    // log so a resumed task cannot exceed maxRepairCycles / maxNoProgressRepairs
+    // (OPEN-ISSUES #1 residual). Fresh tasks have no repair payloads → zeros.
+    const restoredRepair = latestRepairState(stored.events);
+    let repairCycle = restoredRepair?.cycle ?? 0;
+    let noProgressStreak = restoredRepair?.noProgressStreak ?? 0;
+    let previousTreeSha = restoredRepair?.lastCandidateTreeSha;
+    // Failed checks from the most recent verification — fed into repair
+    // replans via PlanContext (recovered from artifacts on resume).
+    let lastFailedChecks: string[] = [];
+    const repairSnapshot = (): RepairSnapshot => ({
+      cycle: repairCycle,
+      noProgressStreak,
+      lastCandidateTreeSha: previousTreeSha,
+    });
+
     const transition = async (
       to: Parameters<ControlPlane['transition']>[1],
       payload?: Record<string, unknown>,
@@ -297,6 +410,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
       if (entryStatus === 'needs_changes') {
         await transition('planning', {
           reason: 'resumed after verification requested changes',
+          repair: repairSnapshot(),
         });
         phase = PHASE_ORDER.planning!;
       }
@@ -320,7 +434,6 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         });
       }
 
-      const { model, modelRef } = modelFor(task);
       const registry = createToolRegistry();
       for (const t of tools.list()) {
         const full = tools.get(t.id);
@@ -330,7 +443,17 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         for (const t of createWorkspaceTools(workspace)) registry.register(t);
       }
       const workspaceRoot = workspace?.root ?? '.';
-      const runtime = makeRuntime(model, workspaceRoot, registry);
+      // One runtime per resolved modelRef — steps may route to different
+      // models (per-role hints or PlanStep.modelRef pins).
+      const runtimes = new Map<string, AgentRuntime>();
+      const runtimeFor = (model: ModelPort, modelRef: string): AgentRuntime => {
+        let rt = runtimes.get(modelRef);
+        if (!rt) {
+          rt = makeRuntime(model, workspaceRoot, registry);
+          runtimes.set(modelRef, rt);
+        }
+        return rt;
+      };
 
       /** Overall task deadline from constraints.deadlineSeconds (if set). */
       const taskDeadlineMs = task.constraints?.deadlineSeconds
@@ -339,6 +462,39 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         : undefined;
       const taskDeadlineExceeded = () =>
         taskDeadlineMs !== undefined && now().getTime() > taskDeadlineMs;
+
+      // Completed step outcomes keyed by stepId — feeds typed `upstream`
+      // inputs for downstream steps and the agent-runs/review evidence
+      // artifacts. Cleared on every plan execution (each repair cycle).
+      const completedSteps = new Map<
+        string,
+        {
+          step: PlanStep;
+          agentRunId?: string;
+          modelRef?: string;
+          outcome: AgentOutcome<unknown>;
+        }
+      >();
+
+      /** Upstream dependency outcomes for a step's typed agent input. */
+      const upstreamFor = (step: PlanStep): UpstreamStepResult[] =>
+        step.dependsOn.flatMap(dep => {
+          const done = completedSteps.get(dep);
+          if (!done) return [];
+          const out = done.outcome;
+          return [
+            {
+              stepId: dep,
+              kind: done.step.kind,
+              role: done.step.role,
+              status: out.status,
+              output:
+                out.status === 'completed' && typeof out.output === 'string'
+                  ? out.output
+                  : undefined,
+            },
+          ];
+        });
 
       /** Runs one agent assignment for a plan step. When `memoKey` is set
        *  and an AgentRunMemo store is configured, a previously completed
@@ -354,32 +510,42 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         if (ctx.memoKey && deps.agentRunMemo) {
           const memoized = await deps.agentRunMemo.findCompleted(ctx.memoKey);
           if (memoized !== undefined) {
-            result.agentOutcomes.push({
-              stepId: step.stepId,
-              outcome: memoized as AgentOutcome<unknown>,
-            });
+            const outcome = memoized as AgentOutcome<unknown>;
+            completedSteps.set(step.stepId, { step, outcome });
+            result.agentOutcomes.push({ stepId: step.stepId, outcome });
             return;
           }
         }
-        const stepDeadline = new Date(now().getTime() + 120_000);
+        // Per-step budget overrides merge over the defaults; task-level
+        // deadline and cost caps still bind (a step cannot exceed them).
+        const stepBudget = step.budget ?? {};
+        const deadlineCandidates = [
+          now().getTime() + 120_000,
+          stepBudget.deadlineAt ? Date.parse(stepBudget.deadlineAt) : undefined,
+          taskDeadlineMs,
+        ].filter((v): v is number => v !== undefined);
         const deadline = new Date(
-          taskDeadlineMs !== undefined
-            ? Math.min(stepDeadline.getTime(), taskDeadlineMs)
-            : stepDeadline.getTime(),
+          Math.min(...deadlineCandidates),
         ).toISOString();
-        const assignment: RoutedAssignment<unknown> = {
+        const costCaps = [
+          task.constraints?.maxCostMicros,
+          stepBudget.maxCostMicros,
+        ].filter((v): v is number => v !== undefined);
+        const input: PlanStepAgentInput = buildStepInput(
+          task,
+          step,
+          upstreamFor(step),
+          { leaseId: lease.leaseId, fencingToken: lease.fencingToken },
+        );
+        const { model: stepModel, modelRef: stepModelRef } = modelForStep(step);
+        const assignment: RoutedAssignment<PlanStepAgentInput> = {
           taskId: task.taskId,
           taskRunId: createId('run'),
           stepId: step.stepId,
           agentRunId: createId('agent'),
           role: step.role,
           assignmentVersion: 1,
-          input: {
-            objective: step.instructions,
-            planStep: step.stepId,
-            role: step.role,
-            lease: { leaseId: lease.leaseId, fencingToken: lease.fencingToken },
-          },
+          input,
           repository: workspace
             ? {
                 repositoryId: task.repository.repositoryId,
@@ -391,21 +557,39 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           allowedCapabilities: step.allowedCapabilities,
           budget: {
             deadlineAt: deadline,
-            maxModelCalls: 10,
-            maxToolCalls: 20,
-            maxTokens: 200_000,
-            maxCostMicros: task.constraints?.maxCostMicros,
+            maxModelCalls: stepBudget.maxModelCalls ?? 10,
+            maxToolCalls: stepBudget.maxToolCalls ?? 20,
+            maxTokens: stepBudget.maxTokens ?? 200_000,
+            maxCostMicros: costCaps.length ? Math.min(...costCaps) : undefined,
           },
           contextArtifactIds: [],
-          modelRef,
+          modelRef: stepModelRef,
         };
-        const outcome = await runtime.run(assignment, ctx.signal);
+        deps.crashHook?.('before_agent_run', {
+          taskId: task.taskId,
+          stepId: step.stepId,
+        });
+        const outcome = await runtimeFor(stepModel, stepModelRef).run(
+          assignment,
+          ctx.signal,
+        );
+        deps.crashHook?.('after_agent_run', {
+          taskId: task.taskId,
+          stepId: step.stepId,
+          status: outcome.status,
+        });
         if (ctx.memoKey && deps.agentRunMemo) {
           await deps.agentRunMemo.recordCompleted(ctx.memoKey, outcome, {
             role: step.role,
-            modelRef,
+            modelRef: stepModelRef,
           });
         }
+        completedSteps.set(step.stepId, {
+          step,
+          agentRunId: assignment.agentRunId,
+          modelRef: stepModelRef,
+          outcome,
+        });
         result.agentOutcomes.push({ stepId: step.stepId, outcome });
         if (outcome.status === 'cancelled') throw new Error('cancelled');
         if (outcome.status === 'failed' || outcome.status === 'blocked') {
@@ -486,6 +670,167 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         }
       };
 
+      /** Replays completed step outcomes from the agent-run memo store.
+       *  Used on resume-at-`verifying` where this process never ran the
+       *  plan, so review evidence can still be recorded for the candidate. */
+      const replayPlanOutcomes = async (
+        planGraph: PlanGraph,
+      ): Promise<Array<{ stepId: string; outcome: AgentOutcome<unknown> }>> => {
+        if (!deps.agentRunMemo) return [];
+        const levels = groupPlanLevels(planGraph);
+        const levelOf = new Map(
+          levels.flatMap((lvl, i) => lvl.map(s => [s.stepId, i] as const)),
+        );
+        const out: Array<{ stepId: string; outcome: AgentOutcome<unknown> }> =
+          [];
+        for (const step of planGraph.steps) {
+          const levelIndex = levelOf.get(step.stepId);
+          if (levelIndex === undefined) continue;
+          const memoized = await deps.agentRunMemo.findCompleted(
+            `${taskId}:${planGraph.planId}:level_${levelIndex}:${step.stepId}`,
+          );
+          if (memoized !== undefined) {
+            out.push({
+              stepId: step.stepId,
+              outcome: memoized as AgentOutcome<unknown>,
+            });
+          }
+        }
+        return out;
+      };
+
+      /** Records multi-agent execution evidence bound to the exact
+       *  candidate: an `agent-runs` summary plus one `agent-review`
+       *  artifact per review step with its parsed disposition. The publish
+       *  gate requires approving review evidence for this tree sha. */
+      const recordAgentEvidence = async (
+        planGraph: PlanGraph,
+        candidateTreeSha: string,
+        manifestId: string,
+      ): Promise<void> => {
+        let outcomes = result.agentOutcomes;
+        if (outcomes.length === 0) {
+          outcomes = await replayPlanOutcomes(planGraph);
+        }
+        if (outcomes.length === 0) return;
+        const stepById = new Map(planGraph.steps.map(s => [s.stepId, s]));
+        const runs: AgentRunRecord[] = [];
+        for (const o of outcomes) {
+          const step = stepById.get(o.stepId);
+          if (!step) continue;
+          const done = completedSteps.get(o.stepId);
+          runs.push({
+            stepId: step.stepId,
+            kind: step.kind,
+            role: step.role,
+            agentRunId: done?.agentRunId,
+            modelRef: done?.modelRef,
+            status: o.outcome.status,
+          });
+          if (step.kind !== 'review') continue;
+          const raw =
+            o.outcome.status === 'completed' &&
+            typeof o.outcome.output === 'string'
+              ? o.outcome.output
+              : '';
+          const disposition = parseReviewDisposition(raw) ?? {
+            verdict: 'unparseable' as const,
+            summary: raw.slice(0, 2000),
+          };
+          const review: AgentReviewRecord = {
+            stepId: step.stepId,
+            role: step.role,
+            agentRunId: done?.agentRunId,
+            disposition,
+            recordedAt: now().toISOString(),
+          };
+          await deps.controlPlane.recordArtifact(task.taskId, {
+            kind: AGENT_REVIEW_ARTIFACT_KIND,
+            content: JSON.stringify(review),
+            metadata: {
+              candidateTreeSha,
+              manifestId,
+              stepId: step.stepId,
+              role: step.role,
+            },
+          });
+        }
+        const record: AgentRunsRecord = {
+          planId: planGraph.planId,
+          repairCycle,
+          runs,
+        };
+        await deps.controlPlane.recordArtifact(task.taskId, {
+          kind: AGENT_RUNS_ARTIFACT_KIND,
+          content: JSON.stringify(record),
+          metadata: { candidateTreeSha, manifestId },
+        });
+      };
+
+      /** Builds the PlanContext for a repair-cycle replan: reviewer
+       *  findings parsed from the just-executed plan's review steps (or
+       *  memo-replayed on resume) plus the failed verification checks.
+       *  On resume the failed checks are recovered from the latest stored
+       *  manifest artifact. */
+      const repairContext = async (
+        planGraph: PlanGraph | undefined,
+      ): Promise<PlanContext> => {
+        const findings: string[] = [];
+        if (planGraph) {
+          let outcomes = result.agentOutcomes;
+          if (outcomes.length === 0) {
+            outcomes = await replayPlanOutcomes(planGraph);
+          }
+          const stepById = new Map(planGraph.steps.map(s => [s.stepId, s]));
+          for (const o of outcomes) {
+            const step = stepById.get(o.stepId);
+            if (step?.kind !== 'review') continue;
+            const text =
+              o.outcome.status === 'completed' &&
+              typeof o.outcome.output === 'string'
+                ? o.outcome.output
+                : '';
+            const d = parseReviewDisposition(text);
+            if (!d) continue;
+            if (d.verdict === 'request_changes') {
+              findings.push(
+                `${step.role} requested changes: ${d.summary || 'no summary'}`,
+              );
+            }
+            for (const f of d.findings) {
+              findings.push(
+                `${step.role} ${f.severity} finding${f.path ? ` (${f.path})` : ''}: ${f.message}`,
+              );
+            }
+          }
+        }
+        let failedChecks = lastFailedChecks;
+        if (failedChecks.length === 0) {
+          const artifacts = await deps.controlPlane
+            .listArtifacts(taskId)
+            .catch(() => []);
+          for (let i = artifacts.length - 1; i >= 0; i--) {
+            const a = artifacts[i]!;
+            if (a.kind !== 'verification-manifest' || !a.content) continue;
+            try {
+              const m = JSON.parse(a.content) as VerificationManifest;
+              if (m.verification?.status === 'verified') break;
+              failedChecks = (m.checks ?? [])
+                .filter(c => c.status !== 'passed')
+                .map(c => `${c.id}:${c.status}`);
+              break;
+            } catch {
+              // malformed artifact — keep looking
+            }
+          }
+        }
+        return {
+          repairCycle,
+          reviewFindings: findings.slice(0, 20),
+          failedChecks,
+        };
+      };
+
       /** Executes a plan through the workflow engine; resolves to a verdict. */
       const executePlan = async (
         plan: PlanGraph,
@@ -493,6 +838,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         verdict: 'completed' | 'failed' | 'cancelled';
         error?: string;
       }> => {
+        completedSteps.clear();
         if (deps.durableEngine) return executePlanDurable(plan);
         const levels = groupPlanLevels(plan);
         const def: WorkflowDefinitionImpl<PlanGraph, PlanGraph> = {
@@ -537,6 +883,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         verdict: 'verified' | 'needs_changes' | 'failed' | 'integrity_failure';
         manifestId?: string;
         candidateTreeSha?: string;
+        failedChecks: string[];
       }> => {
         if (!workspace || !deps.verification) {
           // No workspace/verifier: agent self-report is not verification.
@@ -547,7 +894,10 @@ export function createWorkflowWorker(deps: WorkerDeps) {
             artifactIds: result.artifactIds,
             reason: 'no verification service configured',
           });
-          return { verdict: allCompleted ? 'needs_changes' : 'failed' };
+          return {
+            verdict: allCompleted ? 'needs_changes' : 'failed',
+            failedChecks: [],
+          };
         }
         const identity = await workspace.candidateIdentity();
         const artifactId = createId(ID_PREFIXES.artifact);
@@ -559,6 +909,7 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         });
         // Fencing: results are only applied by the current lease holder.
         await leases.assertCurrent(lease);
+        deps.crashHook?.('before_verify', { taskId: task.taskId });
         const manifest = await deps.verification.verify({
           task,
           workspace,
@@ -592,6 +943,15 @@ export function createWorkflowWorker(deps: WorkerDeps) {
             verificationStatus: manifest.verification.status,
           },
         });
+        // Multi-agent evidence bound to this exact candidate — the publish
+        // gate requires approving review artifacts for the same tree sha.
+        if (plan) {
+          await recordAgentEvidence(
+            plan,
+            identity.treeSha,
+            manifest.manifestId,
+          );
+        }
         const integrityFailed = manifest.checks.some(
           c =>
             (c.id === 'candidate-integrity' || c.id === 'allowed-paths') &&
@@ -607,6 +967,9 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           verdict,
           manifestId: manifest.manifestId,
           candidateTreeSha: manifest.repository.candidateTreeSha,
+          failedChecks: manifest.checks
+            .filter(c => c.status !== 'passed')
+            .map(c => `${c.id}:${c.status}`),
         };
       };
 
@@ -623,9 +986,6 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         (await deps.controlPlane.getPlan(taskId)) ??
         (skipExecution ? undefined : await planner.plan(task));
       result.planId = plan?.planId;
-      let repairCycle = 0;
-      let previousTreeSha: string | undefined;
-      let noProgressStreak = 0;
 
       while (true) {
         if (taskDeadlineExceeded()) {
@@ -636,6 +996,9 @@ export function createWorkflowWorker(deps: WorkerDeps) {
         await advance('running', {
           planId: plan?.planId,
           repairCycle,
+          noProgressStreak,
+          lastCandidateTreeSha: previousTreeSha,
+          repair: repairSnapshot(),
           workspaceBackend: workspace?.backend,
         });
         const exec = skipExecution
@@ -655,8 +1018,9 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           return result;
         }
 
-        const { verdict, manifestId, candidateTreeSha } =
+        const { verdict, manifestId, candidateTreeSha, failedChecks } =
           await verifyCandidate();
+        lastFailedChecks = failedChecks;
         const priorTreeSha = previousTreeSha;
         if (candidateTreeSha) {
           noProgressStreak =
@@ -668,6 +1032,15 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           result.status = 'verified';
           return result;
         }
+        // A repair follows only for `needs_changes` within both bounds.
+        // Count it *before* recording the verdict so the persisted repair
+        // snapshot already reflects the cycle about to run — a crash between
+        // this transition and `planning` then restores the exact count.
+        const willRepair =
+          verdict === 'needs_changes' &&
+          repairCycle < maxRepairs &&
+          noProgressStreak <= maxNoProgress;
+        if (willRepair) repairCycle++;
         await transition(verdict === 'integrity_failure' ? 'failed' : verdict, {
           manifestId,
           reason:
@@ -678,37 +1051,35 @@ export function createWorkflowWorker(deps: WorkerDeps) {
           candidateTreeSha,
           previousCandidateTreeSha: priorTreeSha,
           noProgressStreak,
+          repair: repairSnapshot(),
         });
         result.status = verdict;
         if (
           verdict === 'failed' ||
           verdict === 'integrity_failure' ||
-          repairCycle >= maxRepairs ||
-          noProgressStreak > maxNoProgress
+          !willRepair
         ) {
-          if (
-            verdict !== 'failed' &&
-            verdict !== 'integrity_failure' &&
-            noProgressStreak > maxNoProgress
-          ) {
+          if (verdict === 'needs_changes' && noProgressStreak > maxNoProgress) {
             await transition('failed', {
               reason: `no progress: ${noProgressStreak} consecutive repairs produced identical candidate ${candidateTreeSha}`,
               repairCycle,
+              repair: repairSnapshot(),
             });
             result.status = 'failed';
           }
           return result;
         }
         // needs_changes → bounded repair cycle.
-        repairCycle++;
         await transition('planning', {
           repairCycle,
           candidateTreeSha,
           previousCandidateTreeSha: priorTreeSha,
+          noProgressStreak,
+          repair: repairSnapshot(),
           reason: 'verification requested changes',
         });
         phase = PHASE_ORDER.planning!;
-        plan = await planner.plan(task);
+        plan = await planner.plan(task, await repairContext(plan));
         result.planId = plan.planId;
       }
     } catch (err) {

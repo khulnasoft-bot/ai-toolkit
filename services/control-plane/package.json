@@ -37,6 +37,7 @@
     "@ai-toolkit/platform-agent-planner": "workspace:*",
     "@ai-toolkit/platform-contracts": "workspace:*",
     "@ai-toolkit/platform-domain": "workspace:*",
+    "@ai-toolkit/platform-intelligence": "workspace:*",
     "pg": "^8.23.1"
   },
   "devDependencies": {

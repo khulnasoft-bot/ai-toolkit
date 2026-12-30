@@ -29,8 +29,20 @@ describe('capabilities', () => {
   it('registerModelDescriptors adds multiple descriptors', () => {
     const catalog = createModelCatalog();
     registerModelDescriptors(catalog, [
-      { id: 'a', provider: 'p', capabilities: ['chat'], runtimes: ['node'], streaming: true },
-      { id: 'b', provider: 'p', capabilities: ['embedding'], runtimes: ['node'], streaming: false },
+      {
+        id: 'a',
+        provider: 'p',
+        capabilities: ['chat'],
+        runtimes: ['node'],
+        streaming: true,
+      },
+      {
+        id: 'b',
+        provider: 'p',
+        capabilities: ['embedding'],
+        runtimes: ['node'],
+        streaming: false,
+      },
     ]);
     expect(catalog.list()).toHaveLength(2);
   });
@@ -51,7 +63,9 @@ describe('capabilities', () => {
   it('supportsCapability checks model capabilities', () => {
     const catalog = createDefaultModelCatalog();
     expect(supportsCapability(catalog, 'openai/gpt-4o', 'chat')).toBe(true);
-    expect(supportsCapability(catalog, 'openai/gpt-4o', 'embedding')).toBe(false);
+    expect(supportsCapability(catalog, 'openai/gpt-4o', 'embedding')).toBe(
+      false,
+    );
   });
 
   it('listModelsForProvider filters by provider', () => {

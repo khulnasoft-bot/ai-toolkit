@@ -13,7 +13,14 @@ label with `platform-gap` or `needs-credentials`.
 (`${taskId}:${planId}:level_i:stepId`), the poller claims intermediate
 statuses, and a stale-lease guard stops zombie workers from failing tasks
 they no longer own. Covered by `services/workflow-worker/src/resume.test.ts`.
-Residual: repair-cycle/budget counters reset on resume.
+Residual resolved: repair-cycle/no-progress counters are now persisted in
+transition event payloads (`repair` snapshot on `task.started` /
+`task.planned` / `task.changes_requested` events) and restored from the
+task's event log on resume, so `maxRepairCycles`/`maxNoProgressRepairs`
+cannot be exceeded across crashes. `needs_changes` now emits a canonical
+`task.changes_requested` domain event so its payload (including the repair
+snapshot) is durable. Covered by
+`services/workflow-worker/src/repair-resume.test.ts`.
 
 **Labels:** `platform-gap`
 
@@ -45,8 +52,16 @@ artifact exists yet.
 resulting `EvalBaselineResult` JSON as the baseline artifact; record pass
 rate, safety violations, and usage in `REFACTORING_PLAN.md`.
 
+**Runner:** `scripts/run-eval-baseline.mjs` composes the ModelPort +
+AgentRuntime from env (`AITK_MODEL_PROVIDER=openai|anthropic|fake`,
+`AITK_MODEL_ID`, `AITK_<PROVIDER>_API_KEY`/`<PROVIDER>_API_KEY`) and writes
+the `EvalBaselineResult` JSON (`AITK_EVAL_OUT`, dataset via
+`AITK_EVAL_DATASET`). Verified end-to-end with the fake provider
+(smoke run only — not a real baseline). Still blocked on credentials.
+
 Refs: `packages/platform/agent-evals/src/baseline.ts`,
-`packages/platform/agent-evals/datasets/v1/core.json`.
+`packages/platform/agent-evals/datasets/v1/core.json`,
+`scripts/run-eval-baseline.mjs`.
 
 ## 3. MinIO live verification for snapshot tarballs
 
@@ -98,9 +113,16 @@ with fast checks. It asserts the task was stranded in a non-failed
 intermediate state, then resumes to `verified` and persists a signed
 verification-manifest artifact.
 
-**Residual:** the deterministic crash window is mid-verification (slow check).
-A mid-agent-run SIGKILL harness would add coverage but needs a test hook for a
-deterministic pre-tool/commit window.
+**Residual resolved:** mid-agent-run crash coverage added via
+`WorkerDeps.crashHook` (`services/workflow-worker/src/worker.ts`) — fires at
+`before_agent_run`/`after_agent_run`/`before_verify` plus forwarded
+agent-runtime events (`model_call`, `tool_request`, `tool_result`,
+`budget_exceeded`, `cancelled`). `apps/worker` exposes it as
+`AITK_CRASH_AT=<point>` (SIGKILLs the worker process on first hit).
+`apps/worker/src/crash-resume.e2e.test.ts` now includes a DATABASE_URL-gated
+test that SIGKILLs the worker on the first `model_call` (mid-agent-run,
+pre-tool, pre-commit) and asserts a second worker resumes the stranded
+`running` task to `verified`.
 
 Refs: `apps/worker/src/crash-resume.e2e.test.ts`,
 `services/workflow-engine/src/engine.test.ts` (C1–C9),
@@ -130,10 +152,22 @@ by `pg-outbox.test.ts` (DATABASE_URL-gated) proving a non-task
 `candidate.verified` outbox events when a `verification-manifest` artifact is
 recorded (ids-only payload; manifest content stays in the artifact).
 
-**Residual:** verification/publication services still don't emit standalone
-non-task aggregate envelopes of their own (only the control-plane-mediated
-manifest record does); broader producer wiring needs aggregate envelope
-definitions per service. Task-aggregate state changes should continue to use
+**Residual resolved:** the control plane now fans out non-task aggregate
+envelopes via `ControlPlaneOptions.outbox` (wired to `createPostgresOutbox`
+in `apps/api` when `DATABASE_URL` is set): `verification.completed` →
+`aggregateType: 'verification'` / manifestId, `publication.rejected` →
+`'publication'` / manifestId, `draft_pr.created` → `'draft-pr'` / prId —
+each causally linked (`causationId`) to its task-aggregate event and
+delivered by the same outbox relay. Fan-out is best-effort; the
+task-aggregate event remains authoritative. Covered by the
+`non-task aggregate outbox fan-out` suite in `index.test.ts`.
+
+**Remaining:** the verification/publication _services_ themselves still
+don't originate envelopes — emission is control-plane-mediated at the
+points where it records artifacts/publishes. Standalone service-level
+producers (e.g. the worker emitting `verification.started` under a
+verification aggregate) would need aggregate envelope definitions per
+service. Task-aggregate state changes should continue to use
 `TaskStore.saveWithEvents`.
 
 Refs: `services/control-plane/src/pg-outbox.ts`,

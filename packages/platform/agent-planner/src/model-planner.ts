@@ -7,6 +7,7 @@ import type {
 } from '@ai-toolkit/platform-model-adapters';
 import type {
   AgentRole,
+  PlanContext,
   PlanGraph,
   PlanReviewer,
   PlanReviewVerdict,
@@ -15,6 +16,7 @@ import type {
   TaskPlanner,
 } from './types';
 import { validatePlan } from './validate';
+import { READ_ONLY_ROLES } from './role-contracts';
 
 const STEP_KINDS: readonly PlanStepKind[] = [
   'inspect',
@@ -35,15 +37,6 @@ const AGENT_ROLES: readonly AgentRole[] = [
   'documentation-agent',
   'orchestrator',
 ];
-
-/** Roles whose steps only read — safe to run concurrently with siblings. */
-const READ_ONLY_ROLES: ReadonlySet<AgentRole> = new Set([
-  'repository-analyst',
-  'architect-planner',
-  'security-reviewer',
-  'independent-reviewer',
-  'documentation-agent',
-]);
 
 /** Capability universe model-generated steps may request (fail-safe: the
  *  planner intersects requests with this set, never expanding privileges). */
@@ -107,7 +100,9 @@ Output ONLY a JSON object of the form:
       "instructions": "detailed instructions for the agent",
       "allowedCapabilities": ["capability.id"],
       "dependsOn": ["step_id"],
-      "parallelSafe": true
+      "parallelSafe": true,
+      "modelRef": "optional pinned model reference",
+      "budget": {"maxModelCalls": 5, "maxToolCalls": 10}
     }
   ]
 }
@@ -179,11 +174,42 @@ function normalizeStep(
       allowed.has(c),
     ),
     dependsOn: asStringArray(s.dependsOn),
+    // Conflict control: only read-only roles may ever be parallelSafe —
+    // model output cannot widen concurrency for workspace-writing steps.
     parallelSafe:
-      typeof s.parallelSafe === 'boolean'
-        ? s.parallelSafe
-        : READ_ONLY_ROLES.has(role as AgentRole),
+      READ_ONLY_ROLES.has(role as AgentRole) && s.parallelSafe !== false,
+    modelRef: asString(s.modelRef),
+    budget: normalizeBudget(s.budget),
   };
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+const BUDGET_NUMBER_KEYS = [
+  'maxModelCalls',
+  'maxTokens',
+  'maxCostMicros',
+  'maxToolCalls',
+] as const;
+
+/** Keeps only well-formed numeric budget overrides from model output. */
+function normalizeBudget(raw: unknown): PlanStep['budget'] | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined;
+  const r = raw as Record<string, unknown>;
+  const budget: NonNullable<PlanStep['budget']> = {};
+  for (const key of BUDGET_NUMBER_KEYS) {
+    const v = r[key];
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      budget[key] = v;
+    }
+  }
+  const deadlineAt = asString(r.deadlineAt);
+  if (deadlineAt && !Number.isNaN(Date.parse(deadlineAt))) {
+    budget.deadlineAt = deadlineAt;
+  }
+  return Object.keys(budget).length ? budget : undefined;
 }
 
 export function normalizeModelPlan(
@@ -225,6 +251,7 @@ function planRequest(
   task: TaskSpec,
   modelRef: string,
   options: ModelPlannerOptions,
+  context?: PlanContext,
 ): ModelRequest {
   const capabilityList = (
     options.allowedCapabilities ?? DEFAULT_PLAN_CAPABILITIES
@@ -245,6 +272,15 @@ function planRequest(
           task.constraints
             ? `Constraints: ${JSON.stringify(task.constraints)}`
             : undefined,
+          context?.repairCycle
+            ? `Repair cycle ${context.repairCycle}: the previous candidate failed verification or review. Address the evidence below in the new plan.`
+            : undefined,
+          context?.failedChecks?.length
+            ? `Failed verification checks:\n${context.failedChecks.map(c => `- ${c}`).join('\n')}`
+            : undefined,
+          context?.reviewFindings?.length
+            ? `Reviewer findings on the previous candidate:\n${context.reviewFindings.map(f => `- ${f}`).join('\n')}`
+            : undefined,
           `Allowed capability ids: ${capabilityList}`,
           `Repository base SHA: ${task.repository.baseSha}`,
         ]
@@ -264,9 +300,12 @@ function planRequest(
 export function createModelPlanner(options: ModelPlannerOptions): TaskPlanner {
   const now = options.now ?? (() => new Date());
 
-  async function generate(task: TaskSpec): Promise<PlanGraph> {
+  async function generate(
+    task: TaskSpec,
+    context?: PlanContext,
+  ): Promise<PlanGraph> {
     const response: ModelResponse = await options.model.generate(
-      planRequest(task, options.model.modelRef, options),
+      planRequest(task, options.model.modelRef, options, context),
       new AbortController().signal,
     );
     if (
@@ -303,12 +342,12 @@ export function createModelPlanner(options: ModelPlannerOptions): TaskPlanner {
   }
 
   return {
-    async plan(task) {
+    async plan(task, context) {
       try {
-        return await generate(task);
+        return await generate(task, context);
       } catch (err) {
         if (options.fallback) {
-          return options.fallback.plan(task);
+          return options.fallback.plan(task, context);
         }
         throw err;
       }

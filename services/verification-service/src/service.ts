@@ -8,6 +8,7 @@ import {
   createId,
   ID_PREFIXES,
   MANIFEST_SCHEMA_VERSION,
+  type CheckStatus,
   type TaskSpec,
   type VerificationCheck,
   type VerificationManifest,
@@ -21,6 +22,34 @@ export interface CommandCheck {
   tool?: string;
   toolVersion?: string;
   timeoutMs?: number;
+  /**
+   * Opt-in remote-cache eligibility (roadmap Phase 5). When true and a
+   * `cacheForTenant` resolver is configured, the check result is memoized
+   * keyed on the exact candidate tree sha + command + tool identity +
+   * policy version — identical inputs always hit; any candidate change
+   * misses. Only enable for deterministic checks (builds/tests); leave
+   * unset for network- or time-dependent commands.
+   */
+  cacheable?: boolean;
+}
+
+/** Minimal remote-cache surface (structurally satisfied by
+ *  `createRemoteCache` from `@ai-toolkit/platform-object-store`). */
+export interface CheckResultCache {
+  get(key: {
+    namespace: string;
+    toolchain?: Record<string, string>;
+    inputs?: unknown;
+  }): Promise<{ value?: unknown } | undefined>;
+  set(
+    key: {
+      namespace: string;
+      toolchain?: Record<string, string>;
+      inputs?: unknown;
+    },
+    value: unknown,
+    options?: { producer?: string },
+  ): Promise<unknown>;
 }
 
 export interface VerificationPolicy {
@@ -41,6 +70,12 @@ export interface VerificationServiceOptions {
   /** ed25519 private key; generated ephemerally if omitted. */
   signingKey?: KeyObject;
   keyId?: string;
+  /**
+   * Resolves a tenant-scoped check-result cache (e.g. per-project
+   * `RemoteCache`). Called with `task.projectId`; return undefined to
+   * bypass caching for that tenant.
+   */
+  cacheForTenant?: (tenantId: string) => CheckResultCache | undefined;
   now?: () => Date;
 }
 
@@ -57,6 +92,13 @@ const DEFAULT_POLICY: VerificationPolicy = {
   policyVersion: 'verification-policy-1',
   checks: [],
 };
+
+const VALID_CHECK_STATUSES: ReadonlyArray<CheckStatus> = [
+  'passed',
+  'failed',
+  'skipped',
+  'error',
+];
 
 /** Deterministic serialization shared with the publisher for signature checks. */
 export function canonicalJson(value: unknown): string {
@@ -149,23 +191,66 @@ export function createVerificationService(
     });
 
     // 3. Configured command checks, bound to this exact tree.
+    const cache = options.cacheForTenant?.(task.projectId);
     for (const check of policy.checks) {
+      const tool = check.tool ?? 'shell';
+      const toolVersion = check.toolVersion ?? '1.0';
+      const cacheKey =
+        check.cacheable && cache
+          ? {
+              namespace: 'verification-check',
+              toolchain: { policyVersion: policy.policyVersion },
+              inputs: {
+                treeSha: recomputed.treeSha,
+                command: check.command,
+                tool,
+                toolVersion,
+                timeoutMs: check.timeoutMs ?? null,
+              },
+            }
+          : undefined;
+      const cached = cacheKey ? await cache!.get(cacheKey) : undefined;
+      const hit = cached?.value as
+        | { status?: VerificationCheck['status']; exitCode?: number }
+        | undefined;
+      if (
+        cacheKey &&
+        hit &&
+        typeof hit.status === 'string' &&
+        (VALID_CHECK_STATUSES as readonly string[]).includes(hit.status)
+      ) {
+        checks.push({
+          id: check.id,
+          status: hit.status,
+          tool,
+          toolVersion,
+          exitCode: hit.exitCode,
+        });
+        continue;
+      }
       const started = Date.now();
       const res = await workspace.exec(check.command, {
         timeoutMs: check.timeoutMs,
       });
-      checks.push({
+      const result: VerificationCheck = {
         id: check.id,
         status: res.timedOut
           ? 'error'
           : res.exitCode === 0
             ? 'passed'
             : 'failed',
-        tool: check.tool ?? 'shell',
-        toolVersion: check.toolVersion ?? '1.0',
+        tool,
+        toolVersion,
         exitCode: res.exitCode,
         durationMs: Date.now() - started,
-      });
+      };
+      checks.push(result);
+      if (cacheKey && cache) {
+        await cache.set(cacheKey, {
+          status: result.status,
+          exitCode: result.exitCode,
+        });
+      }
     }
 
     const allPassed = checks.every(c => c.status === 'passed');

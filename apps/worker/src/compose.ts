@@ -32,9 +32,15 @@ import {
 import { createInMemoryWorkflowEngine } from '@ai-toolkit/platform-workflow';
 import {
   createVerificationService,
+  type CheckResultCache,
   type CommandCheck,
   type VerificationService,
 } from '@ai-toolkit/verification-service';
+import {
+  createObjectStoreFromEnv,
+  createRemoteCache,
+  type RemoteCache,
+} from '@ai-toolkit/platform-object-store';
 import { createOpenAI } from '@ai-toolkit/openai';
 import { createAnthropic } from '@ai-toolkit/anthropic';
 import type { LanguageModelV3 } from '@ai-toolkit/provider';
@@ -169,6 +175,9 @@ export function createModelsFromEnv(
  */
 export async function createVerificationFromEnv(
   env: WorkerEnv = process.env,
+  options: {
+    cacheForTenant?: (tenantId: string) => CheckResultCache | undefined;
+  } = {},
 ): Promise<VerificationService> {
   let signingKey: KeyObject | undefined;
   const keyPath = env.AITK_VERIFICATION_PRIVATE_KEY_PATH;
@@ -184,6 +193,7 @@ export async function createVerificationFromEnv(
   return createVerificationService({
     verifierIdentity: env.AITK_VERIFICATION_IDENTITY ?? 'workflow-worker',
     signingKey,
+    cacheForTenant: options.cacheForTenant,
     policy:
       checks || env.AITK_VERIFICATION_POLICY_VERSION
         ? {
@@ -213,8 +223,51 @@ export async function createWorkerFromEnv(
   const controlPlane = createControlPlane({ store });
 
   const models = createModelsFromEnv(env);
-  const verification = await createVerificationFromEnv(env);
+
+  // Phase 5 remote cache for verification checks: enabled via
+  // AITK_VERIFICATION_CACHE=1 plus an object store (AITK_OBJECT_STORE /
+  // AITK_OBJECT_STORE_ROOT for fs, AITK_S3_* for S3/MinIO). One RemoteCache
+  // per projectId keeps tenant isolation inside the shared store.
+  let cacheForTenant:
+    | ((tenantId: string) => CheckResultCache | undefined)
+    | undefined;
+  if (env.AITK_VERIFICATION_CACHE === '1') {
+    const store = createObjectStoreFromEnv(env);
+    if (store) {
+      const caches = new Map<string, RemoteCache>();
+      cacheForTenant = (tenantId: string) => {
+        let cache = caches.get(tenantId);
+        if (!cache) {
+          cache = createRemoteCache({ store, tenantId });
+          caches.set(tenantId, cache);
+        }
+        return cache;
+      };
+      log.info('verification check cache enabled (remote)');
+    } else {
+      log.warn(
+        'AITK_VERIFICATION_CACHE=1 but no object store configured — cache disabled',
+      );
+    }
+  }
+
+  const verification = await createVerificationFromEnv(env, { cacheForTenant });
   const repositoryPathFor = repositoryPathForFromEnv(env);
+
+  // Test-only crash injection (OPEN-ISSUES #4): AITK_CRASH_AT names a
+  // deterministic execution point; the worker SIGKILLs itself on first hit
+  // so crash-resume behavior can be exercised against a real process.
+  const crashAt = env.AITK_CRASH_AT;
+  const crashHook = crashAt
+    ? (point: string) => {
+        if (point === crashAt) {
+          console.error(
+            `[worker] AITK_CRASH_AT=${crashAt} reached — simulating crash`,
+          );
+          process.kill(process.pid, 'SIGKILL');
+        }
+      }
+    : undefined;
 
   // Model-driven planner is opt-in: AITK_MODEL_PLANNER=1 uses the primary
   // model with the heuristic planner as fallback.
@@ -251,6 +304,7 @@ export async function createWorkerFromEnv(
       repositoryPathFor,
       verification,
       leases,
+      crashHook,
     };
   } else {
     const leases = createLeaseManager();
@@ -263,6 +317,7 @@ export async function createWorkerFromEnv(
       repositoryPathFor,
       verification,
       leases,
+      crashHook,
     };
   }
 
@@ -275,6 +330,13 @@ export async function createWorkerFromEnv(
       : undefined,
     concurrency: env.AITK_WORKER_CONCURRENCY
       ? Number(env.AITK_WORKER_CONCURRENCY)
+      : undefined,
+    // Capability scheduling: comma-separated worker capabilities
+    // (e.g. AITK_WORKER_CAPABILITIES=linux,gpu). Unset = accept all tasks.
+    capabilities: env.AITK_WORKER_CAPABILITIES
+      ? env.AITK_WORKER_CAPABILITIES.split(',')
+          .map(c => c.trim())
+          .filter(Boolean)
       : undefined,
     onError: (taskId, error) =>
       log.warn(`task ${taskId} failed: ${String(error)}`),
