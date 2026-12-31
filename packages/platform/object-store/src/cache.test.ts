@@ -158,3 +158,83 @@ describe('remote cache benchmark (reproducible)', () => {
     );
   });
 });
+
+describe('remote cache build-time benchmark (reproducible)', () => {
+  /**
+   * Models the verification-check cache pattern (roadmap Phase 5 exit
+   * criterion): a cache miss pays the full check/build cost, a hit skips
+   * it. `simulateCheck` is deterministic CPU work standing in for
+   * `workspace.exec(check.command)`.
+   */
+  function simulateCheck(): void {
+    // ~1-3ms of deterministic work per "check".
+    let acc = 0;
+    for (let i = 0; i < 200_000; i++) acc = (acc + i * 31) % 1_000_003;
+    if (acc === -1) throw new Error('unreachable');
+  }
+
+  const checkKeys = Array.from({ length: 24 }, (_, i) => ({
+    namespace: 'verification-check',
+    toolchain: {
+      policyVersion: '1.0',
+      os: process.platform,
+      arch: process.arch,
+      node: '20.x',
+    },
+    inputs: { treeSha: `tree_${i}`, command: 'pnpm test', tool: 'shell' },
+  }));
+
+  async function runPass(
+    cache: ReturnType<typeof createRemoteCache>,
+    populate: boolean,
+  ): Promise<{ elapsedMs: number; hits: number; misses: number }> {
+    let hits = 0;
+    let misses = 0;
+    const start = performance.now();
+    for (const k of checkKeys) {
+      const entry = await cache.get(k);
+      if (entry) {
+        hits++;
+        continue;
+      }
+      misses++;
+      simulateCheck(); // the cost a cache hit avoids
+      if (populate) {
+        await cache.set(k, { status: 'passed', exitCode: 0 });
+      }
+    }
+    return {
+      elapsedMs: performance.now() - start,
+      hits,
+      misses,
+    };
+  }
+
+  it('warm cache pass is measurably faster than cold', async () => {
+    const { cache } = setup('bench-build');
+
+    // Cold: every key misses, each pays simulateCheck + a set.
+    const cold = await runPass(cache, true);
+    expect(cold.hits).toBe(0);
+    expect(cold.misses).toBe(checkKeys.length);
+
+    // Warm: identical workload, every key hits, zero simulated checks.
+    const warm = await runPass(cache, false);
+    expect(warm.hits).toBe(checkKeys.length);
+    expect(warm.misses).toBe(0);
+
+    const speedup = cold.elapsedMs / Math.max(warm.elapsedMs, 0.001);
+    // Sanity bound — timings are machine-dependent; the benchmark records
+    // real numbers. A correct cache must still be dramatically faster.
+    expect(warm.elapsedMs).toBeLessThan(cold.elapsedMs);
+    console.log(
+      JSON.stringify({
+        benchmark: 'verification-check-cache-cold-vs-warm',
+        checks: checkKeys.length,
+        coldMs: Math.round(cold.elapsedMs * 100) / 100,
+        warmMs: Math.round(warm.elapsedMs * 100) / 100,
+        speedup: Math.round(speedup * 100) / 100,
+      }),
+    );
+  });
+});

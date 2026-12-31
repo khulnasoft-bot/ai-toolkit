@@ -25,3 +25,4 @@ content/*/registry.d.ts
 content/*/registry.d.ts.map
 .vercel
 .env*
+tsup.config.bundled_*.mjs
